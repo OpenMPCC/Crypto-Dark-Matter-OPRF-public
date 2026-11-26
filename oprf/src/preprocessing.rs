@@ -58,17 +58,17 @@ where u8: From<<E::Field as FiniteField>::PrimeField>
     }
 
 
-    let (lpn_setup_params, lpn_extend_params) = choose_lpn_parameters::<F82t>(batch_size*n*f3_v_size);
+    let (lpn_setup_params, lpn_extend_params) = choose_lpn_parameters::<F82t>(batch_size*m*f3_v_size);
     let mut f3_v = FComVerifier::<F82t>::init(channel, rng, lpn_setup_params, lpn_extend_params).unwrap();
     let a = f3_v.extract_svole_receiver();
 
-    let (lpn_setup_params, lpn_extend_params) = choose_lpn_parameters::<F82t>(batch_size*n*f3_p_size + batch_size*n*2);
+    let (lpn_setup_params, lpn_extend_params) = choose_lpn_parameters::<F82t>(batch_size*m*f3_p_size + batch_size*m*2);
     let mut f3_p = FComProver::<F82t>::init_from_previous_setup_receiver(channel, rng, lpn_setup_params, lpn_extend_params, a).unwrap();
 
-    let (lpn_setup_params_f2, lpn_extend_params_f2) = choose_lpn_parameters::<E::Field>(batch_size*n*3 + batch_size*n*2);
+    let (lpn_setup_params_f2, lpn_extend_params_f2) = choose_lpn_parameters::<E::Field>(batch_size*m*3 + batch_size*m*2);
     let mut f2_p = FComProver::<E::Field>::init_from_previous_setup_receiver(channel, rng, lpn_setup_params_f2, lpn_extend_params_f2, a).unwrap();
     
-    let (lpn_setup_params_f2, lpn_extend_params_f2) = choose_lpn_parameters::<E::Field>(batch_size*n*2);
+    let (lpn_setup_params_f2, lpn_extend_params_f2) = choose_lpn_parameters::<E::Field>(batch_size*m*2);
     let mut f2_v = FComVerifier::<E::Field>::init_from_previous_setup_receiver(channel, rng, lpn_setup_params_f2, lpn_extend_params_f2, a).unwrap();
 
     let (fcom_k_params, fcom_k_params_extend) = choose_lpn_parameters::<E::Field>(batch_size*n*2 + 512);
@@ -240,17 +240,17 @@ where u8: From<<E::Field as FiniteField>::PrimeField>
         }
     }
 
-    let (lpn_setup_params, lpn_extend_params) = choose_lpn_parameters::<F82t>(batch_size*n*f3_p_size);
+    let (lpn_setup_params, lpn_extend_params) = choose_lpn_parameters::<F82t>(batch_size*m*f3_p_size);
     let mut f3_p = FComProver::<F82t>::init(channel, rng, lpn_setup_params, lpn_extend_params).unwrap();
     let a = f3_p.extract_svole_sender();
     
-    let (lpn_setup_params, lpn_extend_params) = choose_lpn_parameters::<F82t>(batch_size*n*f3_v_size + batch_size*n*2);
+    let (lpn_setup_params, lpn_extend_params) = choose_lpn_parameters::<F82t>(batch_size*m*f3_v_size + batch_size*m*2);
     let mut f3_v = FComVerifier::<F82t>::init_from_previous_setup_sender(channel, rng, lpn_setup_params, lpn_extend_params, a).unwrap();
 
-    let (lpn_setup_params_f2, lpn_extend_params_f2) = choose_lpn_parameters::<E::Field>(batch_size*n*3 + batch_size*n*2);
+    let (lpn_setup_params_f2, lpn_extend_params_f2) = choose_lpn_parameters::<E::Field>(batch_size*m*3 + batch_size*m*2);
     let mut f2_v = FComVerifier::<E::Field>::init_from_previous_setup_sender(channel, rng, lpn_setup_params_f2, lpn_extend_params_f2, a).unwrap();
     
-    let (lpn_setup_params_f2, lpn_extend_params_f2) = choose_lpn_parameters::<E::Field>(batch_size*n*2);
+    let (lpn_setup_params_f2, lpn_extend_params_f2) = choose_lpn_parameters::<E::Field>(batch_size*m*2);
     let mut f2_p = FComProver::<E::Field>::init_from_previous_setup_sender(channel, rng, lpn_setup_params_f2, lpn_extend_params_f2, a ).unwrap();
 
     let (fcom_k_params, fcom_k_params_extend) = choose_lpn_parameters::<E::Field>(batch_size*n*2 + 512);

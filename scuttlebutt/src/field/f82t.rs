@@ -465,7 +465,9 @@ impl F82t{
 
     /// As `compute_vector`, for a coefficient vector whose length is only known at run time.
     #[inline]
+    /// Uses the first `arr.len()` entries of `vec`, which must be at least that long.
     pub fn compute_slice(arr: &[F3], vec: &[F82t]) -> F82t{
+        assert!(vec.len() >= arr.len(), "compute_slice: fewer values than coefficients");
         let mut out_msb: __m256i = __m256i::zeroed();
         let mut out_lsb: __m256i = __m256i::zeroed();
         for i in 0..arr.len()/2{
@@ -497,7 +499,13 @@ impl F82t{
             out = a + b;
         }
 
-        out
+        // the pairwise loop skips the last term of an odd-length vector
+        if arr.len() % 2 == 1 {
+            let last = arr.len() - 1;
+            out + arr[last] * vec[last]
+        } else {
+            out
+        }
     }
 }
 
@@ -506,6 +514,20 @@ field_ops!(F82t);
 #[cfg(test)]
 mod tests{
     use super::*;
+
+    #[test]
+    fn compute_slice_matches_sum() {
+        let mut rng = AesRng::from_seed(Block::from([3; 16]));
+        for len in [1, 2, 3, 4, 127, 128] {
+            let arr: Vec<F3> = (0..len).map(|_| F3::random(&mut rng)).collect();
+            let vec: Vec<F82t> = (0..len + 1).map(|_| F82t::random(&mut rng)).collect();
+            let mut expected = F82t::ZERO;
+            for i in 0..len {
+                expected += arr[i] * vec[i];
+            }
+            assert_eq!(F82t::compute_slice(&arr, &vec), expected, "length {}", len);
+        }
+    }
 
     test_field!(test_field, crate::field::F82t);
 

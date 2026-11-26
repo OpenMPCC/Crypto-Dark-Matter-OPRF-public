@@ -14,7 +14,7 @@ use hd_quicksilver::homcom::{FComProver, FComVerifier, MacProver, MacVerifier};
 use rand::{CryptoRng, Rng, SeedableRng};
 use scuttlebutt::{field::{F128b, F384b, F82t, F2, F3}, ring::FiniteRing, AbstractChannel, AesRng, Block};
 
-use crate::{full_wPRF::{w_prf_client_commit_to_input, w_prf_server_commit_to_input}, input_encoding::InputEncoding, oprf_field::OprfField, vole_util::{open_extension_mac_prover, open_extension_mac_verifier}};
+use crate::{input_encoding::{open_masked_encodings_client, open_masked_encodings_server, InputEncoding}, oprf_field::OprfField};
 
 /// Input length d.
 pub const NS_D: usize = 128;
@@ -27,6 +27,12 @@ pub const NS_N: usize = 2 * NS_R + 2;
 pub fn generate_nonsystematic_code() -> Vec<Vec<F3>> {
     let mut rng = AesRng::from_seed(Block::from(*b"non-systematic G"));
     (0..NS_R).map(|_| (0..NS_D).map(|_| F3::random(&mut rng)).collect()).collect()
+}
+
+/// The public code `generate_nonsystematic_code()`, generated once.
+pub fn nonsystematic_code() -> &'static [Vec<F3>] {
+    static CODE: std::sync::OnceLock<Vec<Vec<F3>>> = std::sync::OnceLock::new();
+    CODE.get_or_init(generate_nonsystematic_code)
 }
 
 /// Positions of the two bits (b1, b0) of cell `i` in an encoded input.
@@ -67,7 +73,7 @@ impl InputEncoding for NonSystematicEncoding384 {
     const LA_BITS_PER_INPUT: usize = NS_N + NS_D;
 
     fn encode(inputs: &[F128b]) -> Vec<F384b> {
-        let g = generate_nonsystematic_code();
+        let g = nonsystematic_code();
         inputs.iter().map(|x| ns_encode_input(*x, &g)).collect()
     }
 
@@ -81,31 +87,13 @@ impl InputEncoding for NonSystematicEncoding384 {
         channel: &mut C,
         rng: &mut RNG,
     ) -> Vec<F384b> {
-        let g = generate_nonsystematic_code();
+        let g = nonsystematic_code();
         let batch_size = encoded_inputs.len();
         let (n, m) = (NS_N, Self::LA_BITS_PER_INPUT);
         let (dabits_2, dabits_3) = la_bits;
 
-        let coms = w_prf_client_commit_to_input(encoded_inputs, batch_size, channel, rng, fk);
-
-        let diff = channel.read_serializable::<F384b>().unwrap();
-
-        // Open the encodings masked by the first n laBits of each input
-        let mut c_to_open = Vec::with_capacity(batch_size);
-        let mut c_macs = Vec::with_capacity(batch_size);
-        for j in 0..batch_size {
-            let mut value: F384b = dabits_2[j*m].value().into();
-            let mut mac = dabits_2[j*m].mac() + dabits_2[j*m].value() * diff;
-            let mut pow = F384b::ONE;
-            for i in 1..n {
-                pow.mul_alpha();
-                value += dabits_2[i + j*m].value() * pow;
-                mac += (dabits_2[i + j*m].mac() + dabits_2[i + j*m].value() * diff).mul_alpha_pow(i);
-            }
-            c_to_open.push(value + encoded_inputs[j]);
-            c_macs.push(mac + coms[j]);
-        }
-        open_extension_mac_prover(channel, &c_to_open, &c_macs).unwrap();
+        // Commit to the encodings and open them masked by the first n laBits of each input
+        let (coms, c_to_open) = open_masked_encodings_client(encoded_inputs, dabits_2, m, fk, channel, rng);
 
         // Send x masked by the last D laBits of each input
         let mut x_masks = vec![0u8; x_masks_len(batch_size)];
@@ -157,6 +145,7 @@ impl InputEncoding for NonSystematicEncoding384 {
         }
 
         f3_p.check_zero(channel, &check_macs).unwrap();
+        drop(check_macs);
         f2_p.quicksilver_check_multiply(channel, rng, &cell_triples).unwrap();
         coms
     }
@@ -170,27 +159,11 @@ impl InputEncoding for NonSystematicEncoding384 {
         channel: &mut C,
         rng: &mut RNG,
     ) -> Vec<F384b> {
-        let g = generate_nonsystematic_code();
+        let g = nonsystematic_code();
         let (n, m) = (NS_N, Self::LA_BITS_PER_INPUT);
         let (dabits_2, dabits_3) = la_bits;
 
-        let coms = w_prf_server_commit_to_input(batch_size, channel, rng, fk);
-
-        // Change Delta of commitment
-        let diff = f2_v.get_delta() - fk.get_delta();
-        channel.write_serializable(&diff).unwrap();
-        channel.flush().unwrap();
-
-        let mut c_keys = Vec::with_capacity(batch_size);
-        for j in 0..batch_size {
-            let mut key = dabits_2[j*m].mac();
-            for i in 1..n {
-                key += dabits_2[i + j*m].mac().mul_alpha_pow(i);
-            }
-            c_keys.push(key + coms[j]);
-        }
-        let mut c_values = Vec::with_capacity(batch_size);
-        open_extension_mac_verifier(channel, &c_keys, fk.get_delta(), &mut c_values).unwrap();
+        let (coms, c_values) = open_masked_encodings_server(batch_size, dabits_2, m, f2_v, fk, channel, rng);
 
         let mut x_masks = vec![0u8; x_masks_len(batch_size)];
         channel.read_bytes(&mut x_masks).unwrap();
@@ -229,6 +202,7 @@ impl InputEncoding for NonSystematicEncoding384 {
         }
 
         f3_v.check_zero(channel, rng, &check_keys).unwrap();
+        drop(check_keys);
         f2_v.quicksilver_check_multiply(channel, rng, &cell_triples).unwrap();
         coms
     }
@@ -240,15 +214,15 @@ mod test {
     use std::os::unix::net::UnixStream;
 
     use rand::SeedableRng;
-    use scuttlebutt::{field::{F128b, F384b, F82t, F3}, ring::FiniteRing, AesRng, Block, Channel};
+    use scuttlebutt::{field::{F128b, F384b, F3}, ring::FiniteRing, AesRng, Block, Channel};
 
     use super::*;
     use crate::client_OPRF::{c_oprf_client_with_encoding, c_oprf_server_with_encoding};
-    use crate::client_wPRF::{c_preprocess_client_with_la_bits, c_preprocess_server_with_la_bits};
+    use crate::client_wPRF::{c_preprocess_client_with_encoding, c_preprocess_server_with_encoding};
     use crate::full_wPRF::w_prf_clear;
     use crate::matrix_util::{generate_b, generate_fixed_b_with_width};
     use crate::preprocessing::{init_cdm_oprf_receiver_with_encoding, init_cdm_oprf_sender_with_encoding};
-    use crate::OPRF::OPRFSetting;
+    use crate::OPRF::{CDMOPRFReceiver, CDMOPRFSender, OPRFSetting};
 
     type E = NonSystematicEncoding384;
 
@@ -307,6 +281,49 @@ mod test {
         }
     }
 
+    /// VOLE extensions that the F2 and F3 commitments of both parties perform
+    /// during the online phase of the malicious protocol.
+    fn online_vole_extensions<Enc: InputEncoding<Input = F128b>>(batch_size: usize) -> [usize; 8]
+    where u8: From<<Enc::Field as scuttlebutt::field::FiniteField>::PrimeField>
+    {
+        let seed = Block::from([0; 16]);
+        let (b, bc) = generate_fixed_b_with_width(Enc::Field::BITS);
+        let (b_client, bs) = (b.clone(), bc.clone());
+        let mut rng = AesRng::from_seed(seed);
+        let inputs: Vec<F128b> = (0..batch_size).map(|_| F128b::random(&mut rng)).collect();
+        let (client, server) = UnixStream::pair().unwrap();
+        let handle = std::thread::spawn(move || {
+            let mut rng = AesRng::from_seed(seed);
+            let mut channel = channel(client);
+            let mut r = init_cdm_oprf_receiver_with_encoding::<Enc, _, _>(&mut channel, &mut rng, batch_size, b_client, bc, OPRFSetting::RevealOutput);
+            let ext = |r: &CDMOPRFReceiver<Enc>| [r.f2_p.get_stats().num_vole_extensions_performed, r.f3_p.get_stats().num_vole_extensions_performed,
+                r.f2_v.get_stats().num_vole_extensions_performed, r.f3_v.get_stats().num_vole_extensions_performed];
+            let before = ext(&r);
+            r.oprf_client(inputs, &mut channel, &mut rng);
+            let after = ext(&r);
+            [0, 1, 2, 3].map(|i| after[i] - before[i])
+        });
+        let mut rng = AesRng::from_seed(seed);
+        let mut channel = channel(server);
+        let mut s = init_cdm_oprf_sender_with_encoding::<Enc, _, _>(&mut channel, &mut rng, batch_size, b, bs, OPRFSetting::RevealOutput);
+        let ext = |s: &CDMOPRFSender<Enc>| [s.f2_p.get_stats().num_vole_extensions_performed, s.f3_p.get_stats().num_vole_extensions_performed,
+            s.f2_v.get_stats().num_vole_extensions_performed, s.f3_v.get_stats().num_vole_extensions_performed];
+        let before = ext(&s);
+        s.oprf_server(batch_size, &mut channel, &mut rng);
+        let after = ext(&s);
+        let client = handle.join().unwrap();
+        [client[0], client[1], client[2], client[3], after[0] - before[0], after[1] - before[1], after[2] - before[2], after[3] - before[3]]
+    }
+
+    #[test]
+    fn test_no_vole_extensions_online() {
+        // preprocessing must size the VOLE pools for all laBits of the encoding
+        for batch_size in [2, 64] {
+            assert_eq!(online_vole_extensions::<crate::input_encoding::SystematicEncoding256>(batch_size), [0; 8], "n = 256, batch {}", batch_size);
+            assert_eq!(online_vole_extensions::<E>(batch_size), [0; 8], "n = 384, batch {}", batch_size);
+        }
+    }
+
     #[test]
     fn test_half_malicious_oprf_384() {
         let seed = Block::from([0; 16]);
@@ -316,20 +333,19 @@ mod test {
         let inputs = vec![F128b::random(&mut rng), F128b::random(&mut rng)];
         let inputs_client = inputs.clone();
         let key = F384b::random(&mut rng);
-        let la = E::LA_BITS_PER_INPUT;
 
         let (client, server) = UnixStream::pair().unwrap();
         let handle = std::thread::spawn(move || {
             let mut rng = AesRng::from_seed(seed);
             let mut channel = channel(client);
             let (habits, encoding, mut f3_p, mut f2_p, mut fk, mut fk_delta) =
-                c_preprocess_client_with_la_bits::<F384b, F82t, _, _>(&mut channel, &mut rng, inputs_client.len(), la);
+                c_preprocess_client_with_encoding::<E, _, _>(&mut channel, &mut rng, inputs_client.len());
             c_oprf_client_with_encoding::<E, _, _>(inputs_client, &mut channel, &mut rng, bc, habits, encoding, &mut f3_p, &mut f2_p, &mut fk, &mut fk_delta)
         });
         let mut rng = AesRng::from_seed(seed);
         let mut channel = channel(server);
         let (habits, encoding, mut f2_v, mut f3_v, mut fk, mut fk_delta) =
-            c_preprocess_server_with_la_bits::<F384b, F82t, _, _>(&mut channel, &mut rng, inputs.len(), key, la);
+            c_preprocess_server_with_encoding::<E, _, _>(&mut channel, &mut rng, inputs.len(), key);
         c_oprf_server_with_encoding::<E, _, _>(key, inputs.len(), &mut channel, &mut rng, bs, habits, encoding, &mut f2_v, &mut f3_v, &mut fk, &mut fk_delta);
         let out = handle.join().unwrap();
 
@@ -341,9 +357,9 @@ mod test {
     }
 
     /// Runs only the input check of the malicious protocol on a client that
-    /// claims input `input` with encoding `encoded`, and returns whether the
-    /// server accepts.
-    fn server_accepts(input: F128b, encoded: F384b) -> bool {
+    /// claims input `input` with encoding `encoded`. Returns `None` if the
+    /// server accepts, and otherwise the error it rejected with.
+    fn server_rejection(input: F128b, encoded: F384b) -> Option<String> {
         let seed = Block::from([0; 16]);
         let b = generate_b(NS_N, &mut AesRng::from_seed(seed));
         let b_client = b.clone();
@@ -360,9 +376,18 @@ mod test {
             let mut s = init_cdm_oprf_sender_with_encoding::<E, _, _>(&mut channel, &mut rng, 1, b, vec![], OPRFSetting::RevealOutput);
             E::check_encoded_input(1, &s.encoding_la_bits, &mut s.f2_v, &mut s.f3_v, &mut s.fk, &mut channel, &mut rng);
         });
-        let accepted = server_handle.join().is_ok();
-        let _ = client_handle.join();
-        accepted
+        let server = server_handle.join();
+        // after a rejection the client may fail too, as the server stops talking
+        let client = client_handle.join();
+        match server {
+            Ok(()) => {
+                assert!(client.is_ok(), "client failed although the server accepted");
+                None
+            }
+            Err(e) => Some(e.downcast_ref::<String>().cloned()
+                .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default()),
+        }
     }
 
     fn flip(y: &mut F384b, k: usize) {
@@ -372,7 +397,7 @@ mod test {
     #[test]
     fn test_accept_honest_input() {
         let input = F128b::random(&mut AesRng::from_seed(Block::from([1; 16])));
-        assert!(server_accepts(input, E::encode(&[input])[0]));
+        assert_eq!(server_rejection(input, E::encode(&[input])[0]), None);
     }
 
     #[test]
@@ -385,7 +410,8 @@ mod test {
             .expect("no zero cell");
         flip(&mut y, b1);
         flip(&mut y, b0);
-        assert!(!server_accepts(input, y), "server accepted an invalid (1, 1) cell");
+        let err = server_rejection(input, y).expect("server accepted an invalid (1, 1) cell");
+        assert!(err.contains("checkMultiply fails"), "unexpected rejection: {}", err);
     }
 
     #[test]
@@ -393,7 +419,8 @@ mod test {
         // y encodes x, but the client commits to x' != x
         let mut rng = AesRng::from_seed(Block::from([1; 16]));
         let (x, other) = (F128b::random(&mut rng), F128b::random(&mut rng));
-        assert!(!server_accepts(other, E::encode(&[x])[0]), "server accepted an encoding of a different input");
+        let err = server_rejection(other, E::encode(&[x])[0]).expect("server accepted an encoding of a different input");
+        assert!(err.contains("check_zero failed"), "unexpected rejection: {}", err);
     }
 
     #[test]
@@ -401,6 +428,7 @@ mod test {
         let input = F128b::random(&mut AesRng::from_seed(Block::from([1; 16])));
         let mut y = E::encode(&[input])[0];
         flip(&mut y, NS_N - 1);
-        assert!(!server_accepts(input, y), "server accepted a wrong tail");
+        let err = server_rejection(input, y).expect("server accepted a wrong tail");
+        assert!(err.contains("check_zero failed"), "unexpected rejection: {}", err);
     }
 }

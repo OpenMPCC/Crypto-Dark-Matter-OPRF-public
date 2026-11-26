@@ -4,7 +4,7 @@ use scuttlebutt::{field::{F82t, FiniteField, F3}, AbstractChannel};
 use ocelot::Error;
 
 use crate::{dabits::{OPRFExtensionSharing, OPRFSharing}, full_wPRF::{secret_shared_w_prf_client_with_commitment, secret_shared_w_prf_server_with_commitment, w_prf_client_with_commitment, w_prf_server_with_commitment}, input_encoding::{InputEncoding, SystematicEncoding256}, oprf_field::OprfField};
-use crate::{matrix_util::{generate_b, generate_precompute_tables}, preprocessing::{init_cdm_oprf_receiver_with_encoding, init_cdm_oprf_sender_with_encoding}};
+use crate::{matrix_util::generate_fixed_b_with_width, preprocessing::{init_cdm_oprf_receiver_with_encoding, init_cdm_oprf_sender_with_encoding}};
 
 /// Trait containing the associated types used by an oblivious PRF.
 pub trait ObliviousPrf
@@ -119,9 +119,8 @@ where u8: From<<E::Field as FiniteField>::PrimeField>
         // For CDMOPRFSender, the fields should already be initialized.
         // Usually, init is used for any one-time setup. Here we return an uninitialized dummy.
         let batch_size = 256;
-        // Randomly assing values to B
-        let b = generate_b(E::Field::BITS, _rng);
-        let bs = generate_precompute_tables(&b);
+        // B is public, so both parties must derive the same matrix
+        let (b, bs) = generate_fixed_b_with_width(E::Field::BITS);
         Ok(init_cdm_oprf_sender_with_encoding::<E, _, _>(_channel, _rng, batch_size, b, bs, OPRFSetting::RevealOutput))
     }
 
@@ -155,9 +154,8 @@ where u8: From<<E::Field as FiniteField>::PrimeField>
     ) -> Result<Self, Error> {
         // Usually, init is used for any one-time setup. Here we return an uninitialized dummy.
         let batch_size = 256;
-        // Randomly assing values to B
-        let b = generate_b(E::Field::BITS, _rng);
-        let bc = generate_precompute_tables(&b);
+        // B is public, so both parties must derive the same matrix
+        let (b, bc) = generate_fixed_b_with_width(E::Field::BITS);
         Ok(init_cdm_oprf_receiver_with_encoding::<E, _, _>(_channel, _rng, batch_size, b, bc, OPRFSetting::RevealOutput))
     }
 
@@ -472,6 +470,21 @@ mod test{
             }
         }
 
+    }
+
+    #[test]
+    fn test_trait_init_uses_the_same_b() {
+        // the two parties initialise with independent randomness but must agree on the public B
+        let (client, server) = UnixStream::pair().unwrap();
+        let handle = std::thread::spawn(move || {
+            let mut rng = AesRng::from_seed(Block::from([1; 16]));
+            let mut channel = Channel::new(BufReader::new(client.try_clone().unwrap()), BufWriter::new(client));
+            <CDMOPRFReceiver as Receiver>::init(&mut channel, &mut rng).unwrap().b
+        });
+        let mut rng = AesRng::from_seed(Block::from([2; 16]));
+        let mut channel = Channel::new(BufReader::new(server.try_clone().unwrap()), BufWriter::new(server));
+        let sender = <CDMOPRFSender as Sender>::init(&mut channel, &mut rng).unwrap();
+        assert!(handle.join().unwrap() == sender.b, "the parties use different matrices B");
     }
 
 	#[test]

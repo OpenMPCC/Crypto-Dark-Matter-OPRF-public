@@ -76,6 +76,74 @@ pub trait InputEncoding {
     }
 }
 
+/// Client side of the start of an input check: commits to `encoded_inputs`
+/// with `fk`, then opens each of them masked by the first `F::BITS` of its
+/// `stride` laBits. Returns the commitments and the opened masked values.
+pub(crate) fn open_masked_encodings_client<F: OprfField, C: AbstractChannel, RNG: CryptoRng + Rng>(
+    encoded_inputs: &[F],
+    dabits_2: &[MacProver<F>],
+    stride: usize,
+    fk: &mut FComProver<F>,
+    channel: &mut C,
+    rng: &mut RNG,
+) -> (Vec<F>, Vec<F>)
+where u8: From<<F as FiniteField>::PrimeField>
+{
+    let (n, batch_size) = (F::BITS, encoded_inputs.len());
+    let coms = w_prf_client_commit_to_input(encoded_inputs, batch_size, channel, rng, fk);
+    let diff = channel.read_serializable::<F>().unwrap();
+
+    let mut c_to_open = Vec::with_capacity(batch_size);
+    let mut c_macs = Vec::with_capacity(batch_size);
+    for j in 0..batch_size {
+        let bit = |i: usize| F2::try_from(u8::from(dabits_2[i + j*stride].value())).unwrap();
+        let mut value = F::from(bit(0));
+        let mut mac = dabits_2[j*stride].mac() + diff.mul_bit(bit(0));
+        let mut pow = F::ONE;
+        for i in 1..n {
+            pow.mul_alpha();
+            value += pow.mul_bit(bit(i));
+            mac += (dabits_2[i + j*stride].mac() + diff.mul_bit(bit(i))).mul_alpha_pow(i);
+        }
+        c_to_open.push(value + encoded_inputs[j]);
+        c_macs.push(mac + coms[j]);
+    }
+    open_extension_mac_prover(channel, &c_to_open, &c_macs).unwrap();
+    (coms, c_to_open)
+}
+
+/// Server side of `open_masked_encodings_client`. Returns the commitments and
+/// the opened masked values.
+pub(crate) fn open_masked_encodings_server<F: OprfField, C: AbstractChannel, RNG: CryptoRng + Rng>(
+    batch_size: usize,
+    dabits_2: &[MacVerifier<F>],
+    stride: usize,
+    f2_v: &FComVerifier<F>,
+    fk: &mut FComVerifier<F>,
+    channel: &mut C,
+    rng: &mut RNG,
+) -> (Vec<F>, Vec<F>) {
+    let n = F::BITS;
+    let coms = w_prf_server_commit_to_input(batch_size, channel, rng, fk);
+
+    // Change Delta of commitment
+    let diff = f2_v.get_delta() - fk.get_delta();
+    channel.write_serializable(&diff).unwrap();
+    channel.flush().unwrap();
+
+    let mut c_keys = Vec::with_capacity(batch_size);
+    for j in 0..batch_size {
+        let mut key = dabits_2[j*stride].mac();
+        for i in 1..n {
+            key += dabits_2[i + j*stride].mac().mul_alpha_pow(i);
+        }
+        c_keys.push(key + coms[j]);
+    }
+    let mut c_values = Vec::with_capacity(batch_size);
+    open_extension_mac_verifier(channel, &c_keys, fk.get_delta(), &mut c_values).unwrap();
+    (coms, c_values)
+}
+
 /// The systematic encoding x || b1(z) || b0(z) || 1 || 1 of `encode_input`
 /// into F256b. The check applies the gadget and the parity check matrix H
 /// to the F82t MACs of the bits, and proves b0 * b1 = 0 for every parity cell.
@@ -87,7 +155,7 @@ impl InputEncoding for SystematicEncoding256 {
     const LA_BITS_PER_INPUT: usize = 256;
 
     fn encode(inputs: &[F128b]) -> Vec<F256b> {
-        let (g, _, _) = generate_linear_code();
+        let (g, _, _) = *linear_code();
         let mut encoded_inputs = Vec::with_capacity(inputs.len());
         for i in inputs{
             let encoded = encode_input(*i, g);
@@ -106,44 +174,14 @@ impl InputEncoding for SystematicEncoding256 {
         channel: &mut C,
         rng: &mut RNG,
     ) -> Vec<F256b> {
-        let (_, gadget, h) = generate_linear_code();
+        let (_, gadget, h) = *linear_code();
         let batch_size = encoded_inputs.len();
             
         let n = Self::LA_BITS_PER_INPUT;
         
         let (dabits_2, dabits_3) = la_bits;
         
-        let coms = w_prf_client_commit_to_input(encoded_inputs, batch_size, channel, rng, fk);
-        
-        let diff = channel.read_serializable::<F256b>().unwrap();
-        
-        // Lift dabits
-        let mut dabit_2_values = Vec::with_capacity(batch_size);
-        let mut dabit_2_mac = Vec::with_capacity(batch_size);
-        
-        for j in 0..batch_size{
-            let mut bit_2_value: F256b = dabits_2[0 + j*n].value().into();
-            let mut bit_2_mac   = dabits_2[0 + j*n].mac() + bit_2_value * diff;
-            
-            let mut pow = F256b::ONE;
-            for i in 1..n{
-                pow.mul_alpha();
-                bit_2_value = bit_2_value + dabits_2[i + j*n].value() * pow;
-                bit_2_mac = bit_2_mac + (dabits_2[i + j*n].mac() + dabits_2[i + j*n].value() * diff).mul_alpha_pow(i);
-            }
-            dabit_2_values.push(bit_2_value);
-            dabit_2_mac.push(bit_2_mac);
-        }
-        
-        let mut c_to_open = Vec::with_capacity(batch_size);
-        let mut c_macs = Vec::with_capacity(batch_size);
-        for j in 0..batch_size{
-            let c_c = dabit_2_values[j] + encoded_inputs[j];
-            let c_mac = dabit_2_mac[j] + coms[j];
-            c_to_open.push(c_c);
-            c_macs.push(c_mac);
-        };
-        open_extension_mac_prover(channel, &c_to_open, &c_macs).unwrap();
+        let (coms, c_to_open) = open_masked_encodings_client(encoded_inputs, dabits_2, n, fk, channel, rng);
         
         // Convert mac to F3 and apply gadget & H
         let mut check_macs = Vec::with_capacity(batch_size);
@@ -200,6 +238,7 @@ impl InputEncoding for SystematicEncoding256 {
         }
 
         f3_p.check_zero(channel, &check_macs).unwrap();
+        drop(check_macs);
         f2_p.quicksilver_check_multiply(channel, rng, &cell_triples).unwrap();
         coms
     }
@@ -214,35 +253,11 @@ impl InputEncoding for SystematicEncoding256 {
         rng: &mut RNG,
     ) -> Vec<F256b> {
         let n = Self::LA_BITS_PER_INPUT;
-        let(_, gadget, h) = generate_linear_code();
+        let(_, gadget, h) = *linear_code();
         
         let (dabits_2, dabits_3) = la_bits;
         
-        let coms = w_prf_server_commit_to_input( batch_size, channel, rng, fk);
-        
-        // Change Delta of commitment
-        let diff = f2_v.get_delta() - fk.get_delta();
-        channel.write_serializable(&diff).unwrap();
-        channel.flush().unwrap();
-        
-        // Lift dabits
-        let mut dabit_2_mac = Vec::with_capacity(batch_size);
-        
-        for j in 0..batch_size{
-            let mut bit_2_mac   = dabits_2[0 + j*n].mac();
-            for i in 1..n{
-                bit_2_mac = bit_2_mac + dabits_2[i + j*n].mac().mul_alpha_pow(i);
-            }
-            dabit_2_mac.push(bit_2_mac);
-        }
-        
-        let mut c_keys = Vec::with_capacity(batch_size);
-        for j in 0..batch_size{
-            let c_mac = dabit_2_mac[j] + coms[j];
-            c_keys.push(c_mac);
-        };
-        let mut c_values = Vec::with_capacity(batch_size);
-        open_extension_mac_verifier(channel, &c_keys, fk.get_delta(), &mut c_values).unwrap();
+        let (coms, c_values) = open_masked_encodings_server(batch_size, dabits_2, n, f2_v, fk, channel, rng);
         
         // Convert mac to F3 and apply gadget & H
         let mut check_macs = Vec::with_capacity(batch_size);
@@ -296,6 +311,7 @@ impl InputEncoding for SystematicEncoding256 {
         }
         
         f3_v.check_zero(channel, rng, &check_macs).unwrap();
+        drop(check_macs);
         f2_v.quicksilver_check_multiply(channel, rng, &cell_triples).unwrap();
         coms
     }
@@ -461,6 +477,12 @@ pub fn encode_input(input: F128b, g: [[F3; D]; N_PRIME]) -> F256b{
 
     // Convert into F256b, entry k being the coefficient of alpha^k
     F256b::from_bits(&decompose_vec)
+}
+
+/// The public systematic code `generate_linear_code()`, generated once.
+pub fn linear_code() -> &'static ([[F3; 128]; 128+63], [[F3; 2*(128+63)]; 128 + 63], [[F3; 128+63]; 63]) {
+    static CODE: std::sync::OnceLock<([[F3; 128]; 128+63], [[F3; 2*(128+63)]; 128 + 63], [[F3; 128+63]; 63])> = std::sync::OnceLock::new();
+    CODE.get_or_init(generate_linear_code)
 }
 
 pub fn generate_linear_code() -> 

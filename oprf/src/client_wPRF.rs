@@ -1,6 +1,7 @@
 use ocelot::svole::wykw::choose_lpn_parameters;
 use rand::{CryptoRng, Rng};
-use scuttlebutt::{field::{FiniteField, F3}, ring::FiniteRing, AbstractChannel};
+use scuttlebutt::{field::{FiniteField, F256b, F3, F82t}, ring::FiniteRing, AbstractChannel};
+use crate::input_encoding::{InputEncoding, SystematicEncoding256};
 use crate::{daBits_cnc_consistency::{candidate_client, candidate_server, get_bucket_size}, daBits_code_consistency::{code_candidate_client, code_candidate_server, CodeType}, habits::ha_bit_server, matrix_util::compute_row_using_table, oprf_field::OprfField};
 use hd_quicksilver::homcom::MacVerifier;
 
@@ -8,17 +9,30 @@ use crate::{dabits::OPRFSharing, habits::ha_bit_client, vole_util::*};
 use hd_quicksilver::homcom::{FComProver, FComVerifier, MacProver};
 
 
-pub fn c_preprocess_client<Fb: OprfField, Fp: FiniteField, C: AbstractChannel, RNG: CryptoRng + Rng>(
+/// Preprocessing of the half-malicious protocol for `SystematicEncoding256`.
+pub fn c_preprocess_client<C: AbstractChannel, RNG: CryptoRng + Rng>(
     channel: &mut C,
     rng: &mut RNG,
     batch_size: usize,
-) -> ((Vec<OPRFSharing<Fb>>, Vec<Fp::PrimeField>), 
-(Vec<MacProver<Fb>>, Vec<MacProver<Fp>>),
-      FComProver<Fp>, FComProver<Fb>, FComProver<Fb>, FComProver<Fb>)
-where u8: From<<Fb as FiniteField>::PrimeField>,
-Fp::PrimeField: TryFrom<u8>
+) -> ((Vec<OPRFSharing<F256b>>, Vec<F3>),
+(Vec<MacProver<F256b>>, Vec<MacProver<F82t>>),
+      FComProver<F82t>, FComProver<F256b>, FComProver<F256b>, FComProver<F256b>)
 {
-    c_preprocess_client_with_la_bits(channel, rng, batch_size, Fb::BITS)
+    c_preprocess_client_with_encoding::<SystematicEncoding256, _, _>(channel, rng, batch_size)
+}
+
+/// Preprocessing of the half-malicious protocol, with as many laBits per input
+/// as the input check of `E` needs.
+pub fn c_preprocess_client_with_encoding<E: InputEncoding, C: AbstractChannel, RNG: CryptoRng + Rng>(
+    channel: &mut C,
+    rng: &mut RNG,
+    batch_size: usize,
+) -> ((Vec<OPRFSharing<E::Field>>, Vec<F3>),
+(Vec<MacProver<E::Field>>, Vec<MacProver<F82t>>),
+      FComProver<F82t>, FComProver<E::Field>, FComProver<E::Field>, FComProver<E::Field>)
+where u8: From<<E::Field as FiniteField>::PrimeField>
+{
+    c_preprocess_client_with_la_bits::<E::Field, F82t, _, _>(channel, rng, batch_size, E::LA_BITS_PER_INPUT)
 }
 
 /// As `c_preprocess_client`, with `la_bits_per_input` laBits per input for
@@ -37,11 +51,11 @@ Fp::PrimeField: TryFrom<u8>
     let n = Fb::BITS;
     let m = la_bits_per_input;
 
-    let (lpn_setup_params, lpn_extend_params) = choose_lpn_parameters::<Fp>(batch_size*n*2+400);
+    let (lpn_setup_params, lpn_extend_params) = choose_lpn_parameters::<Fp>(batch_size*m*2+400);
     let mut fcom_p_3 = FComProver::<Fp>::init(channel, rng, lpn_setup_params, lpn_extend_params).unwrap();
     let a  = fcom_p_3.extract_svole_sender();
     
-    let (lpn_setup_params_f2, lpn_extend_params_f2) = choose_lpn_parameters::<Fb>(batch_size*n*3);
+    let (lpn_setup_params_f2, lpn_extend_params_f2) = choose_lpn_parameters::<Fb>(batch_size*m*3);
     let mut fcom_p_2 = FComProver::<Fb>::init_from_previous_setup_sender(channel, rng, lpn_setup_params_f2, lpn_extend_params_f2, a).unwrap();
 
     let (fcom_k_params, fcom_k_params_extend) = choose_lpn_parameters::<Fb>(batch_size*n);
@@ -83,25 +97,41 @@ Fp::PrimeField: TryFrom<u8>
     }
 
 
-    // The key VOLEs each draw n VOLEs per input online; reserve them now so that
-    // no VOLE extension runs in the online phase.
+    // Reserve every VOLE that the online phase draws, so that no VOLE extension
+    // runs online: n for the F2 cell check, and n per input from each of the
+    // key VOLEs.
+    fcom_p_2.voles_reserve(channel, rng, n).unwrap();
     fcom_k.voles_reserve(channel, rng, n*batch_size).unwrap();
     fcom_k_delta.voles_reserve(channel, rng, n*batch_size).unwrap();
     return (ha_bits, encoding_dabits, fcom_p_3, fcom_p_2, fcom_k, fcom_k_delta);
 }
 
-pub fn c_preprocess_server<Fb: OprfField, Fp: FiniteField, C: AbstractChannel, RNG: CryptoRng + Rng>(
+/// Preprocessing of the half-malicious protocol for `SystematicEncoding256`.
+pub fn c_preprocess_server<C: AbstractChannel, RNG: CryptoRng + Rng>(
     channel: &mut C,
     rng: &mut RNG,
     batch_size: usize,
-    key: Fb,
-) -> ((Vec<OPRFSharing<Fb>>, Vec<Fp::PrimeField>), 
-(Vec<MacVerifier<Fb>>, Vec<MacVerifier<Fp>>),
-FComVerifier<Fb>, FComVerifier<Fp>, FComVerifier<Fb>, FComVerifier<Fb>)
-where u8: From<<Fb as FiniteField>::PrimeField>,
-Fp::PrimeField: TryFrom<u8>
+    key: F256b,
+) -> ((Vec<OPRFSharing<F256b>>, Vec<F3>),
+(Vec<MacVerifier<F256b>>, Vec<MacVerifier<F82t>>),
+FComVerifier<F256b>, FComVerifier<F82t>, FComVerifier<F256b>, FComVerifier<F256b>)
 {
-    c_preprocess_server_with_la_bits(channel, rng, batch_size, key, Fb::BITS)
+    c_preprocess_server_with_encoding::<SystematicEncoding256, _, _>(channel, rng, batch_size, key)
+}
+
+/// Preprocessing of the half-malicious protocol, with as many laBits per input
+/// as the input check of `E` needs.
+pub fn c_preprocess_server_with_encoding<E: InputEncoding, C: AbstractChannel, RNG: CryptoRng + Rng>(
+    channel: &mut C,
+    rng: &mut RNG,
+    batch_size: usize,
+    key: E::Field,
+) -> ((Vec<OPRFSharing<E::Field>>, Vec<F3>),
+(Vec<MacVerifier<E::Field>>, Vec<MacVerifier<F82t>>),
+FComVerifier<E::Field>, FComVerifier<F82t>, FComVerifier<E::Field>, FComVerifier<E::Field>)
+where u8: From<<E::Field as FiniteField>::PrimeField>
+{
+    c_preprocess_server_with_la_bits::<E::Field, F82t, _, _>(channel, rng, batch_size, key, E::LA_BITS_PER_INPUT)
 }
 
 /// As `c_preprocess_server`, with `la_bits_per_input` laBits per input for
@@ -121,11 +151,11 @@ Fp::PrimeField: TryFrom<u8>
     let n = Fb::BITS;
     let m = la_bits_per_input;
 
-    let (lpn_setup_params, lpn_extend_params) = choose_lpn_parameters::<Fp>(batch_size*n*2+400);
+    let (lpn_setup_params, lpn_extend_params) = choose_lpn_parameters::<Fp>(batch_size*m*2+400);
     let mut fcom_v_3 = FComVerifier::<Fp>::init(channel, rng, lpn_setup_params, lpn_extend_params).unwrap();
     let a = fcom_v_3.extract_svole_receiver();
     
-    let (lpn_setup_params_f2, lpn_extend_params_f2) = choose_lpn_parameters::<Fb>(batch_size*n*3);
+    let (lpn_setup_params_f2, lpn_extend_params_f2) = choose_lpn_parameters::<Fb>(batch_size*m*3);
     let mut fcom_v_2 = FComVerifier::<Fb>::init_from_previous_setup_receiver(channel, rng, lpn_setup_params_f2, lpn_extend_params_f2, a).unwrap();
 
     let (fcom_k_params, fcom_k_params_extend) = choose_lpn_parameters::<Fb>(batch_size*n);
@@ -166,7 +196,8 @@ Fp::PrimeField: TryFrom<u8>
     }
 
 
-    // Reserve the online key VOLEs; see c_preprocess_client.
+    // Reserve every VOLE that the online phase draws; see c_preprocess_client_with_la_bits.
+    fcom_v_2.voles_reserve(channel, rng, n).unwrap();
     fcom_k.voles_reserve(channel, rng, n*batch_size).unwrap();
     fcom_k_delta.voles_reserve(channel, rng, n*batch_size).unwrap();
     return (ha_bits, encoding_dabits, fcom_v_2, fcom_v_3, fcom_k, fcom_k_delta);
@@ -368,7 +399,7 @@ mod tests{
     use std::{io::{BufReader, BufWriter}, os::unix::net::UnixStream};
 
     use rand::SeedableRng;
-    use scuttlebutt::{field::{F256b, F64b, F82t, F3}, AesRng, Block, Channel};
+    use scuttlebutt::{field::{F256b, F64b, F3}, AesRng, Block, Channel};
 
     use crate::{full_wPRF::{w_prf_clear, w_prf_client_commit_to_input, w_prf_server_commit_to_input}, matrix_util::generate_precompute_tables};
 
@@ -401,7 +432,7 @@ mod tests{
             let writer = BufWriter::new(client);
             let mut channel = Channel::new(reader, writer);
 
-            let (habits, _, _, _, mut fcom_k, mut fcom_k_delta) = c_preprocess_client::<F256b, F82t, _, _>(&mut channel, &mut rng, len);
+            let (habits, _, _, _, mut fcom_k, mut fcom_k_delta) = c_preprocess_client(&mut channel, &mut rng, len);
             let input_coms = w_prf_client_commit_to_input(&inputs, len, &mut channel, &mut rng, &mut fcom_k);
             c_w_prf_client(inputs, len, &mut channel, &mut rng, b, habits, input_coms, &mut fcom_k_delta)
         });
@@ -411,7 +442,7 @@ mod tests{
         let writer = BufWriter::new(server);
         let mut channel = Channel::new(reader, writer);
 
-        let (habits, _, mut fcom_v_2, _, mut fcom_k, mut fcom_k_delta) = c_preprocess_server::<F256b, F82t, _, _>(&mut channel, &mut rng, len, key);
+        let (habits, _, mut fcom_v_2, _, mut fcom_k, mut fcom_k_delta) = c_preprocess_server(&mut channel, &mut rng, len, key);
         let input_coms = w_prf_server_commit_to_input(len, &mut channel, &mut rng, &mut fcom_k);
         c_w_prf_server(key, len, &mut channel, &mut rng, b_s, habits, &mut fcom_v_2, &mut fcom_k_delta, input_coms);
 
@@ -453,7 +484,7 @@ mod tests{
             let writer = BufWriter::new(client);
             let mut channel = Channel::new(reader, writer);
 
-            let (habits, _, _, _, mut fcom_k, mut fcom_k_delta) = c_preprocess_client::<F256b, F82t, _, _>(&mut channel, &mut rng, len);
+            let (habits, _, _, _, mut fcom_k, mut fcom_k_delta) = c_preprocess_client(&mut channel, &mut rng, len);
             let input_coms = w_prf_client_commit_to_input(&inputs, len, &mut channel, &mut rng, &mut fcom_k);
             c_w_prf_client(inputs, len, &mut channel, &mut rng, bc, habits, input_coms, &mut fcom_k_delta)
         });
@@ -463,7 +494,7 @@ mod tests{
         let writer = BufWriter::new(server);
         let mut channel = Channel::new(reader, writer);
 
-        let (habits, _, mut fcom_v_2, _, mut fcom_k, mut fcom_k_delta) = c_preprocess_server::<F256b, F82t, _, _>(&mut channel, &mut rng, len, key);
+        let (habits, _, mut fcom_v_2, _, mut fcom_k, mut fcom_k_delta) = c_preprocess_server(&mut channel, &mut rng, len, key);
         let input_coms = w_prf_server_commit_to_input(len, &mut channel, &mut rng, &mut fcom_k);
         c_w_prf_server(key, len, &mut channel, &mut rng, bs, habits, &mut fcom_v_2, &mut fcom_k_delta, input_coms);
 
