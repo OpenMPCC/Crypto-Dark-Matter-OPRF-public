@@ -69,7 +69,7 @@ pub fn c_oprf_client_with_encoding<E: InputEncoding, C: AbstractChannel, RNG: Cr
     let encoded_inputs = E::encode(&input);
     let batch_size = encoded_inputs.len();
 
-    let coms = E::c_prove_encoded_input(&encoded_inputs, &encoding_da_bits, fcom_p_2, fcom_p_3, fcom_k, channel, rng);
+    let coms = E::c_prove_encoded_input(&input, &encoded_inputs, &encoding_da_bits, fcom_p_2, fcom_p_3, fcom_k, channel, rng);
     c_w_prf_client(encoded_inputs, batch_size, channel, rng, b_tables, ha_bits, coms, fcom_k_delta)
 
 }

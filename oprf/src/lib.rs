@@ -11,6 +11,7 @@ pub mod OPRF;
 pub mod client_OPRF;
 pub mod semi_OPRF;
 pub mod input_encoding;
+pub mod nonsystematic_encoding;
 pub mod matrix_util;
 pub mod oprf_field;
 pub mod vole_util;

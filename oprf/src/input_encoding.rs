@@ -21,9 +21,10 @@ pub trait InputEncoding {
     fn encode(inputs: &[Self::Input]) -> Vec<Self::Field>;
 
     /// Client side of the input check of the malicious protocol: commits to
-    /// `encoded_inputs` with `fk` and proves that they are valid encodings.
-    /// Returns the client's commitments.
+    /// `encoded_inputs`, the encodings of `inputs`, with `fk` and proves that
+    /// they are valid encodings. Returns the client's commitments.
     fn prove_encoded_input<C: AbstractChannel, RNG: CryptoRng + Rng>(
+        inputs: &[Self::Input],
         encoded_inputs: &[Self::Field],
         la_bits: &(Vec<MacProver<Self::Field>>, Vec<MacProver<F82t>>),
         f2_p: &mut FComProver<Self::Field>,
@@ -48,6 +49,7 @@ pub trait InputEncoding {
     /// Client side of the input check of the half-malicious protocol, by
     /// default the same as for the malicious protocol.
     fn c_prove_encoded_input<C: AbstractChannel, RNG: CryptoRng + Rng>(
+        inputs: &[Self::Input],
         encoded_inputs: &[Self::Field],
         la_bits: &(Vec<MacProver<Self::Field>>, Vec<MacProver<F82t>>),
         f2_p: &mut FComProver<Self::Field>,
@@ -56,7 +58,7 @@ pub trait InputEncoding {
         channel: &mut C,
         rng: &mut RNG,
     ) -> Vec<Self::Field> {
-        Self::prove_encoded_input(encoded_inputs, la_bits, f2_p, f3_p, fk, channel, rng)
+        Self::prove_encoded_input(inputs, encoded_inputs, la_bits, f2_p, f3_p, fk, channel, rng)
     }
 
     /// Server side of the input check of the half-malicious protocol, by
@@ -95,6 +97,7 @@ impl InputEncoding for SystematicEncoding256 {
     }
 
     fn prove_encoded_input<C: AbstractChannel, RNG: CryptoRng + Rng>(
+        _inputs: &[F128b],
         encoded_inputs: &[F256b],
         la_bits: &(Vec<MacProver<F256b>>, Vec<MacProver<F82t>>),
         f2_p: &mut FComProver<F256b>,

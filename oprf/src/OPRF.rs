@@ -203,12 +203,12 @@ impl<E: InputEncoding> CDMOPRFReceiver<E>{
 
     fn check_encoded_input<C: AbstractChannel, RNG: CryptoRng + Rng>(&mut self, input: Vec<E::Input>, channel: &mut C, rng: &mut RNG) -> (Vec<E::Field>, usize, Vec<E::Field>) {
         let encoded_inputs = E::encode(&input);
-        self.prove_encoded_input(encoded_inputs, channel, rng)
+        self.prove_encoded_input(input, encoded_inputs, channel, rng)
     }
 
-    fn prove_encoded_input<C: AbstractChannel, RNG: CryptoRng + Rng>(&mut self, encoded_inputs: Vec<E::Field>, channel: &mut C, rng: &mut RNG) -> (Vec<E::Field>, usize, Vec<E::Field>) {
+    fn prove_encoded_input<C: AbstractChannel, RNG: CryptoRng + Rng>(&mut self, inputs: Vec<E::Input>, encoded_inputs: Vec<E::Field>, channel: &mut C, rng: &mut RNG) -> (Vec<E::Field>, usize, Vec<E::Field>) {
         let batch_size = encoded_inputs.len();
-        let coms = E::prove_encoded_input(&encoded_inputs, &self.encoding_la_bits, &mut self.f2_p, &mut self.f3_p, &mut self.fk, channel, rng);
+        let coms = E::prove_encoded_input(&inputs, &encoded_inputs, &self.encoding_la_bits, &mut self.f2_p, &mut self.f3_p, &mut self.fk, channel, rng);
         (encoded_inputs, batch_size, coms)
     }
 }
@@ -588,7 +588,8 @@ mod test{
         let b_client = b.clone();
 
         let mut b_rng = AesRng::from_seed(seed);
-        let mut encoded = encode_input(F128b::random(&mut b_rng), generate_linear_code().0);
+        let input = F128b::random(&mut b_rng);
+        let mut encoded = encode_input(input, generate_linear_code().0);
         let (b0, b1) = (0..N_PRIME - D)
             .map(parity_cell)
             .find(|&(b0, b1)| coefficient_bit(&encoded, b0) == F2::ZERO && coefficient_bit(&encoded, b1) == F2::ZERO)
@@ -604,7 +605,7 @@ mod test{
             let mut channel = Channel::new(reader, writer);
 
             let mut receiver = init_cdm_oprf_receiver(&mut channel, &mut rng, 1, b_client, bc, OPRFSetting::RevealOutput);
-            receiver.prove_encoded_input(vec![encoded], &mut channel, &mut rng);
+            receiver.prove_encoded_input(vec![input], vec![encoded], &mut channel, &mut rng);
         });
         let server_handle = std::thread::spawn(move || {
             let mut rng = AesRng::from_seed(seed);
