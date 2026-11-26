@@ -209,6 +209,9 @@ pub use f128b::F128b;
 mod f256b;
 pub use f256b::F256b;
 
+mod f384b;
+pub use f384b::F384b;
+
 mod f64b;
 pub use f64b::F64b;
 
