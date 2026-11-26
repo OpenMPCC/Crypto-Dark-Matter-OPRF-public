@@ -460,9 +460,15 @@ impl F82t{
 
     /// Compute a vector of multiplications and sum the results using AVX2 instructions
     pub fn compute_vector<const C: usize>(arr: [F3; C], vec: &Vec<F82t>) -> F82t{
+        F82t::compute_slice(&arr, vec)
+    }
+
+    /// As `compute_vector`, for a coefficient vector whose length is only known at run time.
+    #[inline]
+    pub fn compute_slice(arr: &[F3], vec: &[F82t]) -> F82t{
         let mut out_msb: __m256i = __m256i::zeroed();
         let mut out_lsb: __m256i = __m256i::zeroed();
-        for i in 0..C/2{
+        for i in 0..arr.len()/2{
             let a = arr[2*i];
             let b = arr[2*i+1];
             let ax = vec[2*i];

@@ -1,14 +1,14 @@
 use ocelot::svole::wykw::choose_lpn_parameters;
 use rand::{CryptoRng, Rng};
-use scuttlebutt::{field::{F256b, FiniteField, F3}, ring::FiniteRing, AbstractChannel};
-use crate::{daBits_cnc_consistency::{candidate_client, candidate_server, get_bucket_size}, daBits_code_consistency::{code_candidate_client, code_candidate_server, CodeType}, habits::ha_bit_server, matrix_util::compute_row_using_table};
+use scuttlebutt::{field::{FiniteField, F3}, ring::FiniteRing, AbstractChannel};
+use crate::{daBits_cnc_consistency::{candidate_client, candidate_server, get_bucket_size}, daBits_code_consistency::{code_candidate_client, code_candidate_server, CodeType}, habits::ha_bit_server, matrix_util::compute_row_using_table, oprf_field::OprfField};
 use hd_quicksilver::homcom::MacVerifier;
 
 use crate::{dabits::OPRFSharing, habits::ha_bit_client, vole_util::*};
 use hd_quicksilver::homcom::{FComProver, FComVerifier, MacProver};
 
 
-pub fn c_preprocess_client<Fb: FiniteField, Fp: FiniteField, C: AbstractChannel, RNG: CryptoRng + Rng>(
+pub fn c_preprocess_client<Fb: OprfField, Fp: FiniteField, C: AbstractChannel, RNG: CryptoRng + Rng>(
     channel: &mut C,
     rng: &mut RNG,
     batch_size: usize,
@@ -18,7 +18,24 @@ pub fn c_preprocess_client<Fb: FiniteField, Fp: FiniteField, C: AbstractChannel,
 where u8: From<<Fb as FiniteField>::PrimeField>,
 Fp::PrimeField: TryFrom<u8>
 {
-    let n = 256;
+    c_preprocess_client_with_la_bits(channel, rng, batch_size, Fb::BITS)
+}
+
+/// As `c_preprocess_client`, with `la_bits_per_input` laBits per input for
+/// the input check (see `InputEncoding::LA_BITS_PER_INPUT`).
+pub fn c_preprocess_client_with_la_bits<Fb: OprfField, Fp: FiniteField, C: AbstractChannel, RNG: CryptoRng + Rng>(
+    channel: &mut C,
+    rng: &mut RNG,
+    batch_size: usize,
+    la_bits_per_input: usize,
+) -> ((Vec<OPRFSharing<Fb>>, Vec<Fp::PrimeField>), 
+(Vec<MacProver<Fb>>, Vec<MacProver<Fp>>),
+      FComProver<Fp>, FComProver<Fb>, FComProver<Fb>, FComProver<Fb>)
+where u8: From<<Fb as FiniteField>::PrimeField>,
+Fp::PrimeField: TryFrom<u8>
+{
+    let n = Fb::BITS;
+    let m = la_bits_per_input;
 
     let (lpn_setup_params, lpn_extend_params) = choose_lpn_parameters::<Fp>(batch_size*n*2+400);
     let mut fcom_p_3 = FComProver::<Fp>::init(channel, rng, lpn_setup_params, lpn_extend_params).unwrap();
@@ -36,28 +53,31 @@ Fp::PrimeField: TryFrom<u8>
     let mut ha_bits: (Vec<OPRFSharing<Fb>>, Vec<Fp::PrimeField>) = (Vec::new(), Vec::new());
     let mut encoding_dabits: (Vec<MacProver<Fb>>, Vec<MacProver<Fp>>) = (Vec::new(), Vec::new());
     if n*batch_size > 1<<21{
-        let interations = (n*batch_size) / (1<<20);
+        // chunks of 2^20 haBits
+        let inputs_per_chunk = (1<<20) / n;
+        let interations = batch_size / inputs_per_chunk;
         for _ in 0..(interations-1){
-            let habits= ha_bit_client::<Fb, Fp, _, _>(1<<20, &mut fcom_p_2, channel, rng);
+            let habits= ha_bit_client::<Fb, Fp, _, _>(inputs_per_chunk*n, &mut fcom_p_2, channel, rng);
             ha_bits.0.extend(habits.0);
             ha_bits.1.extend(habits.1);
-            let encoding = code_candidate_client(1<<20, &mut fcom_p_2, &mut fcom_p_3, channel, rng, &CodeType::Large);
+            let encoding = code_candidate_client(inputs_per_chunk*m, &mut fcom_p_2, &mut fcom_p_3, channel, rng, &CodeType::Large);
             encoding_dabits.0.extend(encoding.0);
             encoding_dabits.1.extend(encoding.1);
         }
-        let habits= ha_bit_client::<Fb, Fp, _, _>(n*batch_size - (interations-1)*(1<<20), &mut fcom_p_2, channel, rng);
+        let rest = batch_size - (interations-1)*inputs_per_chunk;
+        let habits= ha_bit_client::<Fb, Fp, _, _>(rest*n, &mut fcom_p_2, channel, rng);
         ha_bits.0.extend(habits.0);
         ha_bits.1.extend(habits.1);
-        let encoding = code_candidate_client(n*batch_size - (interations-1)*(1<<20), &mut fcom_p_2, &mut fcom_p_3, channel, rng, &CodeType::Large);
+        let encoding = code_candidate_client(rest*m, &mut fcom_p_2, &mut fcom_p_3, channel, rng, &CodeType::Large);
         encoding_dabits.0.extend(encoding.0);
         encoding_dabits.1.extend(encoding.1);
     } else {
         ha_bits = ha_bit_client::<Fb, Fp, _, _>(n*batch_size, &mut fcom_p_2, channel, rng);
-        if n*batch_size >= 1<<14{
-            encoding_dabits = code_candidate_client(n*batch_size, &mut fcom_p_2, &mut fcom_p_3, channel, rng, &CodeType::Large);
+        if m*batch_size >= 1<<14{
+            encoding_dabits = code_candidate_client(m*batch_size, &mut fcom_p_2, &mut fcom_p_3, channel, rng, &CodeType::Large);
         }else{
-            let bucket_size = get_bucket_size(n*batch_size);
-            encoding_dabits = candidate_client((n*batch_size, bucket_size, 3), &mut fcom_p_2, &mut fcom_p_3, channel, rng)
+            let bucket_size = get_bucket_size(m*batch_size);
+            encoding_dabits = candidate_client((m*batch_size, bucket_size, 3), &mut fcom_p_2, &mut fcom_p_3, channel, rng)
         }
         
     }
@@ -70,7 +90,7 @@ Fp::PrimeField: TryFrom<u8>
     return (ha_bits, encoding_dabits, fcom_p_3, fcom_p_2, fcom_k, fcom_k_delta);
 }
 
-pub fn c_preprocess_server<Fb: FiniteField, Fp: FiniteField, C: AbstractChannel, RNG: CryptoRng + Rng>(
+pub fn c_preprocess_server<Fb: OprfField, Fp: FiniteField, C: AbstractChannel, RNG: CryptoRng + Rng>(
     channel: &mut C,
     rng: &mut RNG,
     batch_size: usize,
@@ -81,7 +101,25 @@ FComVerifier<Fb>, FComVerifier<Fp>, FComVerifier<Fb>, FComVerifier<Fb>)
 where u8: From<<Fb as FiniteField>::PrimeField>,
 Fp::PrimeField: TryFrom<u8>
 {
-    let n = 256;
+    c_preprocess_server_with_la_bits(channel, rng, batch_size, key, Fb::BITS)
+}
+
+/// As `c_preprocess_server`, with `la_bits_per_input` laBits per input for
+/// the input check (see `InputEncoding::LA_BITS_PER_INPUT`).
+pub fn c_preprocess_server_with_la_bits<Fb: OprfField, Fp: FiniteField, C: AbstractChannel, RNG: CryptoRng + Rng>(
+    channel: &mut C,
+    rng: &mut RNG,
+    batch_size: usize,
+    key: Fb,
+    la_bits_per_input: usize,
+) -> ((Vec<OPRFSharing<Fb>>, Vec<Fp::PrimeField>), 
+(Vec<MacVerifier<Fb>>, Vec<MacVerifier<Fp>>),
+FComVerifier<Fb>, FComVerifier<Fp>, FComVerifier<Fb>, FComVerifier<Fb>)
+where u8: From<<Fb as FiniteField>::PrimeField>,
+Fp::PrimeField: TryFrom<u8>
+{
+    let n = Fb::BITS;
+    let m = la_bits_per_input;
 
     let (lpn_setup_params, lpn_extend_params) = choose_lpn_parameters::<Fp>(batch_size*n*2+400);
     let mut fcom_v_3 = FComVerifier::<Fp>::init(channel, rng, lpn_setup_params, lpn_extend_params).unwrap();
@@ -99,28 +137,31 @@ Fp::PrimeField: TryFrom<u8>
     let mut ha_bits: (Vec<OPRFSharing<Fb>>, Vec<Fp::PrimeField>) = (Vec::new(), Vec::new());
     let mut encoding_dabits: (Vec<MacVerifier<Fb>>, Vec<MacVerifier<Fp>>) = (Vec::new(), Vec::new());
     if n*batch_size > 1<<21{
-        let interations = (n*batch_size) / (1<<20);
+        // chunks of 2^20 haBits
+        let inputs_per_chunk = (1<<20) / n;
+        let interations = batch_size / inputs_per_chunk;
         for _ in 0..(interations-1){
-            let habits= ha_bit_server::<Fb, Fp, _, _>(1<<20, &mut fcom_v_2, channel, rng);
+            let habits= ha_bit_server::<Fb, Fp, _, _>(inputs_per_chunk*n, &mut fcom_v_2, channel, rng);
             ha_bits.0.extend(habits.0);
             ha_bits.1.extend(habits.1);
-            let encoding = code_candidate_server(1<<20, &mut fcom_v_2, &mut fcom_v_3, channel, rng, &CodeType::Large);
+            let encoding = code_candidate_server(inputs_per_chunk*m, &mut fcom_v_2, &mut fcom_v_3, channel, rng, &CodeType::Large);
             encoding_dabits.0.extend(encoding.0);
             encoding_dabits.1.extend(encoding.1);
         }
-        let habits= ha_bit_server::<Fb, Fp, _, _>(n*batch_size - (interations-1)*(1<<20), &mut fcom_v_2, channel, rng);
+        let rest = batch_size - (interations-1)*inputs_per_chunk;
+        let habits= ha_bit_server::<Fb, Fp, _, _>(rest*n, &mut fcom_v_2, channel, rng);
         ha_bits.0.extend(habits.0);
         ha_bits.1.extend(habits.1);
-        let encoding = code_candidate_server(n*batch_size - (interations-1)*(1<<20), &mut fcom_v_2, &mut fcom_v_3, channel, rng, &CodeType::Large);
+        let encoding = code_candidate_server(rest*m, &mut fcom_v_2, &mut fcom_v_3, channel, rng, &CodeType::Large);
             encoding_dabits.0.extend(encoding.0);
             encoding_dabits.1.extend(encoding.1);
     } else {
         ha_bits = ha_bit_server::<Fb, Fp, _, _>(n*batch_size, &mut fcom_v_2, channel, rng);
-        if n*batch_size >= 1<<14{   
-            encoding_dabits = code_candidate_server(n*batch_size, &mut fcom_v_2, &mut fcom_v_3, channel, rng, &CodeType::Large);
+        if m*batch_size >= 1<<14{   
+            encoding_dabits = code_candidate_server(m*batch_size, &mut fcom_v_2, &mut fcom_v_3, channel, rng, &CodeType::Large);
         }else{
-            let bucket_size = get_bucket_size(n*batch_size);
-            encoding_dabits = candidate_server((n*batch_size, bucket_size, 3), &mut fcom_v_2, &mut fcom_v_3, channel, rng)
+            let bucket_size = get_bucket_size(m*batch_size);
+            encoding_dabits = candidate_server((m*batch_size, bucket_size, 3), &mut fcom_v_2, &mut fcom_v_3, channel, rng)
         }
     }
 
@@ -131,17 +172,17 @@ Fp::PrimeField: TryFrom<u8>
     return (ha_bits, encoding_dabits, fcom_v_2, fcom_v_3, fcom_k, fcom_k_delta);
 }
 
-pub fn c_w_prf_client<C: AbstractChannel, RNG: CryptoRng + Rng>(
-    inputs: Vec<F256b>,
+pub fn c_w_prf_client<F: OprfField, C: AbstractChannel, RNG: CryptoRng + Rng>(
+    inputs: Vec<F>,
     batch_size: usize,
     channel: &mut C,
     rng: &mut RNG,
     b_tables: Vec<F3>,
-    ha_bits: (Vec<OPRFSharing<F256b>>, Vec<F3>),
-    input_coms: Vec<F256b>,
-    fcom_k_delta: &mut FComProver<F256b>,
+    ha_bits: (Vec<OPRFSharing<F>>, Vec<F3>),
+    input_coms: Vec<F>,
+    fcom_k_delta: &mut FComProver<F>,
 ) -> Vec<F3>{
-    let n = 256;
+    let n = F::BITS;
     let t = 82;
    
     let mut mac_share = Vec::with_capacity(batch_size);
@@ -161,14 +202,14 @@ pub fn c_w_prf_client<C: AbstractChannel, RNG: CryptoRng + Rng>(
     let mut habit_2_mac = Vec::with_capacity(batch_size);
 
     for j in 0..batch_size{
-        let mut bit_2_value: F256b = ha_bits.0[0 + j*n].0.into();
+        let mut bit_2_value: F = ha_bits.0[0 + j*n].0.into();
         let mut bit_2_mac   = ha_bits.0[0 + j*n].1.mac();
         
-        let mut pow = F256b::ONE;
+        let mut pow = F::ONE;
         for i in 1..n{
-            pow.shift_left_once();
+            pow.mul_alpha();
             bit_2_value = bit_2_value + ha_bits.0[i + j*n].0 * pow;
-            bit_2_mac = bit_2_mac + ha_bits.0[i + j*n].1.mac().pow_mul(i);
+            bit_2_mac = bit_2_mac + ha_bits.0[i + j*n].1.mac().mul_alpha_pow(i);
         }
         habit_2_values.push(bit_2_value);
         habit_2_mac.push(bit_2_mac);
@@ -187,7 +228,7 @@ pub fn c_w_prf_client<C: AbstractChannel, RNG: CryptoRng + Rng>(
     drop(habit_2_mac);
     open_extension_mac_prover(channel, &c_to_open, &c_macs).unwrap();
 
-    let c_server = channel.read_serializable_seq::<F256b>(c_to_open.len()).unwrap();
+    let c_server = channel.read_serializable_seq::<F>(c_to_open.len()).unwrap();
 
     let mut c = Vec::with_capacity(batch_size);
     for j in 0..batch_size{
@@ -200,17 +241,13 @@ pub fn c_w_prf_client<C: AbstractChannel, RNG: CryptoRng + Rng>(
 
     let mut out_share = Vec::new();
     for j in 0..batch_size{
-        let mut c_bit_string = [F3::ZERO; 256];
-        for i in 0..128{
-            let c_i = (c[j].low >> i) & 1;
-            let c_i: F3 = F3::try_from(c_i).unwrap();
+        let mut c_bit_string = vec![F3::ZERO; n];
+        for i in 0..n{
+            let c_i: F3 = F3{msb: 0, lsb: c[j].bit(i)};
             c_bit_string[i] = c_i;
-            let c_i = (c[j].high >> i) & 1;
-            let c_i: F3 = F3::try_from(c_i).unwrap();
-            c_bit_string[i + 128] = c_i;
         }
 
-        let mut value_share = [F3::ZERO; 256];
+        let mut value_share = vec![F3::ZERO; n];
 
         for i in 0..n{
             let b_3_i = ha_bits.1[i + j*n];
@@ -218,7 +255,7 @@ pub fn c_w_prf_client<C: AbstractChannel, RNG: CryptoRng + Rng>(
             value_share[i] = val;
         }
 
-        let values = compute_row_using_table(&b_tables, value_share.into());
+        let values = compute_row_using_table(&b_tables, &value_share);
         for i in 0..t{
             out_share.push(values[i]);
         }
@@ -234,24 +271,24 @@ pub fn c_w_prf_client<C: AbstractChannel, RNG: CryptoRng + Rng>(
     out
 }
 
-pub fn c_w_prf_server<C: AbstractChannel, RNG: CryptoRng + Rng>(
-    _key: F256b,
+pub fn c_w_prf_server<F: OprfField, C: AbstractChannel, RNG: CryptoRng + Rng>(
+    _key: F,
     batch_size: usize,
     channel: &mut C,
     rng: &mut RNG,
     b_tables: Vec<F3>,
-    ha_bits: (Vec<OPRFSharing<F256b>>, Vec<F3>),
-    fcom_v: &mut FComVerifier<F256b>,
-    fcom_k_delta: &mut FComVerifier<F256b>,
-    input_coms: Vec<F256b>,
+    ha_bits: (Vec<OPRFSharing<F>>, Vec<F3>),
+    fcom_v: &mut FComVerifier<F>,
+    fcom_k_delta: &mut FComVerifier<F>,
+    input_coms: Vec<F>,
 ) -> (){
-    let n = 256;
+    let n = F::BITS;
     let t = 82;
 
     let mut key_share = Vec::with_capacity(batch_size);
     for j in 0..batch_size{
         let mut z_1 = lift_verifier_vole(fcom_k_delta, channel, rng, n);
-        let d: F256b = channel.read_serializable().unwrap();
+        let d: F = channel.read_serializable().unwrap();
         z_1 = z_1 - fcom_k_delta.get_delta() * d;
 
         key_share.push(fcom_v.get_delta() * input_coms[j] - z_1);
@@ -262,14 +299,14 @@ pub fn c_w_prf_server<C: AbstractChannel, RNG: CryptoRng + Rng>(
     let mut habit_2_key = Vec::with_capacity(batch_size);
 
     for j in 0..batch_size{
-        let mut bit_2_value: F256b = ha_bits.0[0+j*n].0.into();
+        let mut bit_2_value: F = ha_bits.0[0+j*n].0.into();
         let mut bit_2_key   = ha_bits.0[0+j*n].2.mac();
         
-        let mut pow = F256b::ONE;
+        let mut pow = F::ONE;
         for i in 1..n{
-            pow.shift_left_once();
+            pow.mul_alpha();
             bit_2_value = bit_2_value + ha_bits.0[i + j*n].0 * pow;
-            bit_2_key = bit_2_key + ha_bits.0[i + j*n].2.mac().pow_mul(i);
+            bit_2_key = bit_2_key + ha_bits.0[i + j*n].2.mac().mul_alpha_pow(i);
         }
         habit_2_values.push(bit_2_value);
         habit_2_key.push(bit_2_key);
@@ -286,7 +323,7 @@ pub fn c_w_prf_server<C: AbstractChannel, RNG: CryptoRng + Rng>(
     drop(key_share);
     drop(habit_2_values);
     drop(habit_2_key);
-    let mut c_opened: Vec<F256b> = Vec::new();
+    let mut c_opened: Vec<F> = Vec::new();
     open_extension_mac_verifier(channel, &c_keys, fcom_v.get_delta(), &mut c_opened).unwrap();
 
     channel.write_serializable_seq(&c_to_open).unwrap();
@@ -302,17 +339,13 @@ pub fn c_w_prf_server<C: AbstractChannel, RNG: CryptoRng + Rng>(
 
     let mut out_share = Vec::new();
     for j in 0..batch_size{
-        let mut c_bit_string = [F3::ZERO; 256];
-        for i in 0..128{
-            let c_i = (c[j].low >> i) & 1;
-            let c_i: F3 = F3::try_from(c_i).unwrap();
+        let mut c_bit_string = vec![F3::ZERO; n];
+        for i in 0..n{
+            let c_i: F3 = F3{msb: 0, lsb: c[j].bit(i)};
             c_bit_string[i] = c_i;
-            let c_i = (c[j].high >> i) & 1;
-            let c_i: F3 = F3::try_from(c_i).unwrap();
-            c_bit_string[i + 128] = c_i;
         }
 
-        let mut value_share = [F3::ZERO; 256];
+        let mut value_share = vec![F3::ZERO; n];
 
         for i in 0..n{
             let b_3_i = ha_bits.1[i + j*n];
@@ -320,7 +353,7 @@ pub fn c_w_prf_server<C: AbstractChannel, RNG: CryptoRng + Rng>(
             value_share[i] = val;
         }
 
-        let values = compute_row_using_table(&b_tables, value_share.into());
+        let values = compute_row_using_table(&b_tables, &value_share);
         for i in 0..t{
             out_share.push(values[i]);
         }
@@ -346,19 +379,19 @@ mod tests{
         let seed = Block::from([0; 16]);
 
         let mut b_rng = AesRng::from_seed(seed);
-        let mut b_m: [[F3; 256];82] = [[F3::ZERO; 256]; 82];
+        let mut b_m = vec![vec![F3::ZERO; 256]; 82];
         // Randomly assing values to B
         for i in 0..82 {
             for j in 0..256 {
                 b_m[i][j] = F3::random(&mut b_rng);
             }
         }
-        let b = generate_precompute_tables(b_m);
+        let b = generate_precompute_tables(&b_m);
         let b_s = b.clone();
         let key = F256b::from(F64b::from(50u64));
         let inputs = vec![F256b::random(&mut b_rng)];
         let len = inputs.len();
-        let clear = inputs.iter().map(|x| w_prf_clear(key, *x, b_m)).collect::<Vec<_>>();
+        let clear = inputs.iter().map(|x| w_prf_clear(key, *x, &b_m)).collect::<Vec<_>>();
 
         let (client, server) = UnixStream::pair().unwrap();
 
@@ -397,20 +430,20 @@ mod tests{
         let seed = Block::from([0; 16]);
 
         let mut b_rng = AesRng::from_seed(seed);
-        let mut b: [[F3; 256];82] = [[F3::ZERO; 256]; 82];
+        let mut b = vec![vec![F3::ZERO; 256]; 82];
         // Randomly assing values to B
         for i in 0..82 {
             for j in 0..256 {
                 b[i][j] = F3::random(&mut b_rng);
             }
         }
-        let bc = generate_precompute_tables(b);
+        let bc = generate_precompute_tables(&b);
         let bs = bc.clone();
 
         let key = F256b::from(F64b::from(50u64));
         let inputs = vec![F256b::random(&mut b_rng), F256b::random(&mut b_rng), F256b::random(&mut b_rng)];
         let len = inputs.len();
-        let clear = inputs.iter().map(|x| w_prf_clear(key, *x, b)).collect::<Vec<_>>();
+        let clear = inputs.iter().map(|x| w_prf_clear(key, *x, &b)).collect::<Vec<_>>();
 
         let (client, server) = UnixStream::pair().unwrap();
 

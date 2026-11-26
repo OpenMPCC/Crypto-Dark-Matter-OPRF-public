@@ -1,7 +1,302 @@
 use std::u8;
 
-use rand::SeedableRng;
-use scuttlebutt::{field::{F128b, F256b, F64t, F82t, FiniteField, F2, F3}, ring::FiniteRing, AesRng};
+use hd_quicksilver::homcom::{FComProver, FComVerifier, MacProver, MacVerifier};
+use rand::{CryptoRng, Rng, SeedableRng};
+use scuttlebutt::{field::{F128b, F256b, F64t, F82t, FiniteField, F2, F3}, ring::FiniteRing, AbstractChannel, AesRng};
+
+use crate::{full_wPRF::{w_prf_client_commit_to_input, w_prf_server_commit_to_input}, oprf_field::OprfField, vole_util::{open_extension_mac_prover, open_extension_mac_verifier}};
+
+/// An encoding of PRF inputs into the field of the weak PRF, with the
+/// zero-knowledge check that the client's committed field elements are valid
+/// encodings. The check consumes `LA_BITS_PER_INPUT` laBits per input: random
+/// bits with MACs both in `Field` and in F82t, generated in preprocessing.
+pub trait InputEncoding {
+    /// Field of the weak PRF.
+    type Field: OprfField;
+    /// PRF input.
+    type Input: Copy + Send + 'static;
+    /// Number of laBits the input check consumes per input.
+    const LA_BITS_PER_INPUT: usize;
+
+    fn encode(inputs: &[Self::Input]) -> Vec<Self::Field>;
+
+    /// Client side of the input check of the malicious protocol: commits to
+    /// `encoded_inputs` with `fk` and proves that they are valid encodings.
+    /// Returns the client's commitments.
+    fn prove_encoded_input<C: AbstractChannel, RNG: CryptoRng + Rng>(
+        encoded_inputs: &[Self::Field],
+        la_bits: &(Vec<MacProver<Self::Field>>, Vec<MacProver<F82t>>),
+        f2_p: &mut FComProver<Self::Field>,
+        f3_p: &mut FComProver<F82t>,
+        fk: &mut FComProver<Self::Field>,
+        channel: &mut C,
+        rng: &mut RNG,
+    ) -> Vec<Self::Field>;
+
+    /// Server side of the input check of the malicious protocol. Panics if
+    /// the check fails, and returns the server's commitments otherwise.
+    fn check_encoded_input<C: AbstractChannel, RNG: CryptoRng + Rng>(
+        batch_size: usize,
+        la_bits: &(Vec<MacVerifier<Self::Field>>, Vec<MacVerifier<F82t>>),
+        f2_v: &mut FComVerifier<Self::Field>,
+        f3_v: &mut FComVerifier<F82t>,
+        fk: &mut FComVerifier<Self::Field>,
+        channel: &mut C,
+        rng: &mut RNG,
+    ) -> Vec<Self::Field>;
+
+    /// Client side of the input check of the half-malicious protocol, by
+    /// default the same as for the malicious protocol.
+    fn c_prove_encoded_input<C: AbstractChannel, RNG: CryptoRng + Rng>(
+        encoded_inputs: &[Self::Field],
+        la_bits: &(Vec<MacProver<Self::Field>>, Vec<MacProver<F82t>>),
+        f2_p: &mut FComProver<Self::Field>,
+        f3_p: &mut FComProver<F82t>,
+        fk: &mut FComProver<Self::Field>,
+        channel: &mut C,
+        rng: &mut RNG,
+    ) -> Vec<Self::Field> {
+        Self::prove_encoded_input(encoded_inputs, la_bits, f2_p, f3_p, fk, channel, rng)
+    }
+
+    /// Server side of the input check of the half-malicious protocol, by
+    /// default the same as for the malicious protocol.
+    fn c_check_encoded_input<C: AbstractChannel, RNG: CryptoRng + Rng>(
+        batch_size: usize,
+        la_bits: &(Vec<MacVerifier<Self::Field>>, Vec<MacVerifier<F82t>>),
+        f2_v: &mut FComVerifier<Self::Field>,
+        f3_v: &mut FComVerifier<F82t>,
+        fk: &mut FComVerifier<Self::Field>,
+        channel: &mut C,
+        rng: &mut RNG,
+    ) -> Vec<Self::Field> {
+        Self::check_encoded_input(batch_size, la_bits, f2_v, f3_v, fk, channel, rng)
+    }
+}
+
+/// The systematic encoding x || b1(z) || b0(z) || 1 || 1 of `encode_input`
+/// into F256b. The check applies the gadget and the parity check matrix H
+/// to the F82t MACs of the bits, and proves b0 * b1 = 0 for every parity cell.
+pub struct SystematicEncoding256;
+
+impl InputEncoding for SystematicEncoding256 {
+    type Field = F256b;
+    type Input = F128b;
+    const LA_BITS_PER_INPUT: usize = 256;
+
+    fn encode(inputs: &[F128b]) -> Vec<F256b> {
+        let (g, _, _) = generate_linear_code();
+        let mut encoded_inputs = Vec::with_capacity(inputs.len());
+        for i in inputs{
+            let encoded = encode_input(*i, g);
+            encoded_inputs.push(encoded);
+        }
+        encoded_inputs
+    }
+
+    fn prove_encoded_input<C: AbstractChannel, RNG: CryptoRng + Rng>(
+        encoded_inputs: &[F256b],
+        la_bits: &(Vec<MacProver<F256b>>, Vec<MacProver<F82t>>),
+        f2_p: &mut FComProver<F256b>,
+        f3_p: &mut FComProver<F82t>,
+        fk: &mut FComProver<F256b>,
+        channel: &mut C,
+        rng: &mut RNG,
+    ) -> Vec<F256b> {
+        let (_, gadget, h) = generate_linear_code();
+        let batch_size = encoded_inputs.len();
+            
+        let n = Self::LA_BITS_PER_INPUT;
+        
+        let (dabits_2, dabits_3) = la_bits;
+        
+        let coms = w_prf_client_commit_to_input(encoded_inputs, batch_size, channel, rng, fk);
+        
+        let diff = channel.read_serializable::<F256b>().unwrap();
+        
+        // Lift dabits
+        let mut dabit_2_values = Vec::with_capacity(batch_size);
+        let mut dabit_2_mac = Vec::with_capacity(batch_size);
+        
+        for j in 0..batch_size{
+            let mut bit_2_value: F256b = dabits_2[0 + j*n].value().into();
+            let mut bit_2_mac   = dabits_2[0 + j*n].mac() + bit_2_value * diff;
+            
+            let mut pow = F256b::ONE;
+            for i in 1..n{
+                pow.mul_alpha();
+                bit_2_value = bit_2_value + dabits_2[i + j*n].value() * pow;
+                bit_2_mac = bit_2_mac + (dabits_2[i + j*n].mac() + dabits_2[i + j*n].value() * diff).mul_alpha_pow(i);
+            }
+            dabit_2_values.push(bit_2_value);
+            dabit_2_mac.push(bit_2_mac);
+        }
+        
+        let mut c_to_open = Vec::with_capacity(batch_size);
+        let mut c_macs = Vec::with_capacity(batch_size);
+        for j in 0..batch_size{
+            let c_c = dabit_2_values[j] + encoded_inputs[j];
+            let c_mac = dabit_2_mac[j] + coms[j];
+            c_to_open.push(c_c);
+            c_macs.push(c_mac);
+        };
+        open_extension_mac_prover(channel, &c_to_open, &c_macs).unwrap();
+        
+        // Convert mac to F3 and apply gadget & H
+        let mut check_macs = Vec::with_capacity(batch_size);
+        let mut cell_triples = Vec::with_capacity(batch_size * (N_PRIME - D));
+        let mut c_bit_string = [F3::ZERO; 256];
+        for j in 0..batch_size{
+            let mut mac_f3 = Vec::with_capacity(254);
+
+            for i in 0..256{
+                c_bit_string[i] = F3{msb: 0, lsb: c_to_open[j].bit(i)};
+            }
+        
+            // Convert to F3
+            for i in 254..256{
+                let dabit3_i = dabits_3[i+j*n];
+                let c_i = c_bit_string[i];
+                let mac = dabit3_i.mac() + c_i * dabit3_i.mac();
+                let mac = MacProver::new(F3::ONE, mac);
+                let mac = f3_p.affine_add_cst(F3::ONE + F3::ONE, mac);
+                check_macs.push(mac);
+            }
+        
+            for i in 0..254{
+                let dabit3_i = dabits_3[i+j*n];
+                let c_i = c_bit_string[i];
+        
+        
+                let mac = dabit3_i.mac() + c_i * dabit3_i.mac();
+                mac_f3.push(mac);
+            }
+        
+
+            // each parity cell must be valid: b0 * b1 = 0, proved on the F2
+            // MACs of the same bits, where multiplication is much cheaper
+            for i in 0..(N_PRIME - D){
+                let (b0, b1) = parity_cell(i);
+                cell_triples.push((
+                    f2_p.affine_add_cst(coefficient_bit(&c_to_open[j], b0), dabits_2[b0 + j*n]),
+                    f2_p.affine_add_cst(coefficient_bit(&c_to_open[j], b1), dabits_2[b1 + j*n]),
+                    MacProver::new(F2::ZERO, F256b::ZERO),
+                ));
+            }
+
+            // apply gadget
+            let gadget_out = apply_gadget(mac_f3.try_into().unwrap(), gadget);
+
+            // apply H
+            let check_matrix: [F82t; 63] = apply_parity_check_matrix_f82t(gadget_out, h);
+            for i in 0..63{
+                check_macs.push(MacProver::new(F3::ZERO,check_matrix[i]));
+            }
+
+
+        }
+
+        f3_p.check_zero(channel, &check_macs).unwrap();
+        f2_p.quicksilver_check_multiply(channel, rng, &cell_triples).unwrap();
+        coms
+    }
+
+    fn check_encoded_input<C: AbstractChannel, RNG: CryptoRng + Rng>(
+        batch_size: usize,
+        la_bits: &(Vec<MacVerifier<F256b>>, Vec<MacVerifier<F82t>>),
+        f2_v: &mut FComVerifier<F256b>,
+        f3_v: &mut FComVerifier<F82t>,
+        fk: &mut FComVerifier<F256b>,
+        channel: &mut C,
+        rng: &mut RNG,
+    ) -> Vec<F256b> {
+        let n = Self::LA_BITS_PER_INPUT;
+        let(_, gadget, h) = generate_linear_code();
+        
+        let (dabits_2, dabits_3) = la_bits;
+        
+        let coms = w_prf_server_commit_to_input( batch_size, channel, rng, fk);
+        
+        // Change Delta of commitment
+        let diff = f2_v.get_delta() - fk.get_delta();
+        channel.write_serializable(&diff).unwrap();
+        channel.flush().unwrap();
+        
+        // Lift dabits
+        let mut dabit_2_mac = Vec::with_capacity(batch_size);
+        
+        for j in 0..batch_size{
+            let mut bit_2_mac   = dabits_2[0 + j*n].mac();
+            for i in 1..n{
+                bit_2_mac = bit_2_mac + dabits_2[i + j*n].mac().mul_alpha_pow(i);
+            }
+            dabit_2_mac.push(bit_2_mac);
+        }
+        
+        let mut c_keys = Vec::with_capacity(batch_size);
+        for j in 0..batch_size{
+            let c_mac = dabit_2_mac[j] + coms[j];
+            c_keys.push(c_mac);
+        };
+        let mut c_values = Vec::with_capacity(batch_size);
+        open_extension_mac_verifier(channel, &c_keys, fk.get_delta(), &mut c_values).unwrap();
+        
+        // Convert mac to F3 and apply gadget & H
+        let mut check_macs = Vec::with_capacity(batch_size);
+        let mut cell_triples = Vec::with_capacity(batch_size * (N_PRIME - D));
+        let mut c_bit_string = [F3::ZERO; 256];
+        for j in 0..batch_size{
+            let mut mac_f3 = Vec::with_capacity(254);
+
+            for i in 0..256{
+                c_bit_string[i] = F3{msb: 0, lsb: c_values[j].bit(i)};
+            }
+            // Convert to F3
+            for i in 254..256{
+                let dabit3_i = dabits_3[i+j*n];
+                let c_i = c_bit_string[i];
+        
+                let mac = -(c_i*f3_v.get_delta()) + dabit3_i.mac() + c_i * dabit3_i.mac();
+                let mac = MacVerifier::new(mac);
+                let mac = f3_v.affine_add_cst(F3::ONE + F3::ONE, mac);
+                check_macs.push(mac);
+            }
+        
+            for i in 0..254{
+                let dabit3_i = dabits_3[i+j*n];
+                let c_i = c_bit_string[i];
+        
+                let mac = -(c_i*f3_v.get_delta()) + dabit3_i.mac() + c_i * dabit3_i.mac();
+                mac_f3.push(mac);
+            }
+
+
+            // each parity cell must be valid: b0 * b1 = 0, proved on the F2
+            // MACs of the same bits, where multiplication is much cheaper
+            for i in 0..(N_PRIME - D){
+                let (b0, b1) = parity_cell(i);
+                cell_triples.push((
+                    f2_v.affine_add_cst(coefficient_bit(&c_values[j], b0), dabits_2[b0 + j*n]),
+                    f2_v.affine_add_cst(coefficient_bit(&c_values[j], b1), dabits_2[b1 + j*n]),
+                    MacVerifier::new(F256b::ZERO),
+                ));
+            }
+
+            // apply gadget
+            let gadget_out = apply_gadget(mac_f3.try_into().unwrap(), gadget);
+        
+            // apply H
+            let check_matrix: [F82t; 63] = apply_parity_check_matrix_f82t(gadget_out, h);
+            for i in 0..63{
+                check_macs.push(MacVerifier::new(check_matrix[i]));
+            }
+        }
+        
+        f3_v.check_zero(channel, rng, &check_macs).unwrap();
+        f2_v.quicksilver_check_multiply(channel, rng, &cell_triples).unwrap();
+        coms
+    }
+}
 
 pub const D: usize = 128;
 pub const N_PRIME: usize = 128 + 63;
@@ -30,9 +325,8 @@ pub fn parity_cell(i: usize) -> (usize, usize) {
 }
 
 /// Coefficient of alpha^p in `y`.
-pub fn coefficient_bit(y: &F256b, p: usize) -> F2 {
-    let word = if p < 128 { y.low >> p } else { y.high >> (p - 128) };
-    F2::try_from((word & 1) as u8).unwrap()
+pub fn coefficient_bit<F: OprfField>(y: &F, p: usize) -> F2 {
+    F2::try_from(y.bit(p)).unwrap()
 }
 
 /// Rearranges x || b1 || b0 into 0^D || b1 || x || b0, so that row i of the
@@ -163,14 +457,7 @@ pub fn encode_input(input: F128b, g: [[F3; D]; N_PRIME]) -> F256b{
     assert_eq!(decompose_vec.len(), 256);
 
     // Convert into F256b, entry k being the coefficient of alpha^k
-    let mut low = 0u128;
-    let mut high = 0u128;
-    for i in 0..128{
-        low |= (u8::from(decompose_vec[i]) as u128) << i;
-        high |= (u8::from(decompose_vec[i+128]) as u128) << i;
-    }
-
-    F256b{high, low}
+    F256b::from_bits(&decompose_vec)
 }
 
 pub fn generate_linear_code() -> 
