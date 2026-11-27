@@ -71,7 +71,7 @@ where u8: From<<E::Field as FiniteField>::PrimeField>
     let (lpn_setup_params_f2, lpn_extend_params_f2) = choose_lpn_parameters::<E::Field>(batch_size*m*2);
     let mut f2_v = FComVerifier::<E::Field>::init_from_previous_setup_receiver(channel, rng, lpn_setup_params_f2, lpn_extend_params_f2, a).unwrap();
 
-    let (fcom_k_params, fcom_k_params_extend) = choose_lpn_parameters::<E::Field>(batch_size*n*2 + 512);
+    let (fcom_k_params, fcom_k_params_extend) = choose_lpn_parameters::<E::Field>(batch_size*n*2 + 2*n);
     let mut fk = FComProver::<E::Field>::init_from_previous_setup_receiver(channel, rng, fcom_k_params, fcom_k_params_extend, a).unwrap();
 
     let (lpn_share_setup_params, lpn_share_extend_params) = choose_lpn_parameters::<E::Field>(batch_size*n);
@@ -253,7 +253,7 @@ where u8: From<<E::Field as FiniteField>::PrimeField>
     let (lpn_setup_params_f2, lpn_extend_params_f2) = choose_lpn_parameters::<E::Field>(batch_size*m*2);
     let mut f2_p = FComProver::<E::Field>::init_from_previous_setup_sender(channel, rng, lpn_setup_params_f2, lpn_extend_params_f2, a ).unwrap();
 
-    let (fcom_k_params, fcom_k_params_extend) = choose_lpn_parameters::<E::Field>(batch_size*n*2 + 512);
+    let (fcom_k_params, fcom_k_params_extend) = choose_lpn_parameters::<E::Field>(batch_size*n*2 + 2*n);
     let mut fk: FComVerifier<E::Field> = FComVerifier::<E::Field>::init_from_previous_setup_sender(channel, rng, fcom_k_params, fcom_k_params_extend, a).unwrap();
 
     let (lpn_share_setup_params, lpn_share_extend_params) = choose_lpn_parameters::<E::Field>(batch_size*n);

@@ -283,7 +283,7 @@ mod test {
 
     /// VOLE extensions that the F2 and F3 commitments of both parties perform
     /// during the online phase of the malicious protocol.
-    fn online_vole_extensions<Enc: InputEncoding<Input = F128b>>(batch_size: usize) -> [usize; 8]
+    fn online_vole_extensions<Enc: InputEncoding<Input = F128b>>(batch_size: usize) -> [usize; 12]
     where u8: From<<Enc::Field as scuttlebutt::field::FiniteField>::PrimeField>
     {
         let seed = Block::from([0; 16]);
@@ -296,31 +296,30 @@ mod test {
             let mut rng = AesRng::from_seed(seed);
             let mut channel = channel(client);
             let mut r = init_cdm_oprf_receiver_with_encoding::<Enc, _, _>(&mut channel, &mut rng, batch_size, b_client, bc, OPRFSetting::RevealOutput);
-            let ext = |r: &CDMOPRFReceiver<Enc>| [r.f2_p.get_stats().num_vole_extensions_performed, r.f3_p.get_stats().num_vole_extensions_performed,
-                r.f2_v.get_stats().num_vole_extensions_performed, r.f3_v.get_stats().num_vole_extensions_performed];
+            let ext = |r: &CDMOPRFReceiver<Enc>| [r.f2_p.get_stats(), r.f3_p.get_stats(), r.f2_v.get_stats(), r.f3_v.get_stats(), r.fk.get_stats(), r.fk_delta.get_stats()];
             let before = ext(&r);
             r.oprf_client(inputs, &mut channel, &mut rng);
             let after = ext(&r);
-            [0, 1, 2, 3].map(|i| after[i] - before[i])
+            [0, 1, 2, 3, 4, 5].map(|i| after[i].num_vole_extensions_performed - before[i].num_vole_extensions_performed)
         });
         let mut rng = AesRng::from_seed(seed);
         let mut channel = channel(server);
         let mut s = init_cdm_oprf_sender_with_encoding::<Enc, _, _>(&mut channel, &mut rng, batch_size, b, bs, OPRFSetting::RevealOutput);
-        let ext = |s: &CDMOPRFSender<Enc>| [s.f2_p.get_stats().num_vole_extensions_performed, s.f3_p.get_stats().num_vole_extensions_performed,
-            s.f2_v.get_stats().num_vole_extensions_performed, s.f3_v.get_stats().num_vole_extensions_performed];
+        let ext = |s: &CDMOPRFSender<Enc>| [s.f2_p.get_stats(), s.f3_p.get_stats(), s.f2_v.get_stats(), s.f3_v.get_stats(), s.fk.get_stats(), s.fk_delta.get_stats()];
         let before = ext(&s);
         s.oprf_server(batch_size, &mut channel, &mut rng);
         let after = ext(&s);
         let client = handle.join().unwrap();
-        [client[0], client[1], client[2], client[3], after[0] - before[0], after[1] - before[1], after[2] - before[2], after[3] - before[3]]
+        let server = [0, 1, 2, 3, 4, 5].map(|i| after[i].num_vole_extensions_performed - before[i].num_vole_extensions_performed);
+        [client[0], client[1], client[2], client[3], client[4], client[5], server[0], server[1], server[2], server[3], server[4], server[5]]
     }
 
     #[test]
     fn test_no_vole_extensions_online() {
         // preprocessing must size the VOLE pools for all laBits of the encoding
         for batch_size in [2, 64] {
-            assert_eq!(online_vole_extensions::<crate::input_encoding::SystematicEncoding256>(batch_size), [0; 8], "n = 256, batch {}", batch_size);
-            assert_eq!(online_vole_extensions::<E>(batch_size), [0; 8], "n = 384, batch {}", batch_size);
+            assert_eq!(online_vole_extensions::<crate::input_encoding::SystematicEncoding256>(batch_size), [0; 12], "n = 256, batch {}", batch_size);
+            assert_eq!(online_vole_extensions::<E>(batch_size), [0; 12], "n = 384, batch {}", batch_size);
         }
     }
 
