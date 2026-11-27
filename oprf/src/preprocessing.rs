@@ -184,6 +184,7 @@ where u8: From<<E::Field as FiniteField>::PrimeField>
     f2_p.voles_reserve(channel, rng, 2*n).unwrap();
     fk.voles_reserve(channel, rng, 2*n*batch_size + 2*n).unwrap();
     fk_delta.voles_reserve(channel, rng, n*batch_size + n).unwrap();
+    f3_p.voles_reserve(channel, rng, E::online_f3_voles(batch_size)).unwrap();
 
     CDMOPRFReceiver{f2_p, f3_p, f2_v, f3_v, fk, fk_delta, da_bits, encoding_la_bits, mac_delta_0, b, b_tables}
 }
@@ -364,6 +365,7 @@ where u8: From<<E::Field as FiniteField>::PrimeField>
     f2_v.voles_reserve(channel, rng, 2*n).unwrap();
     fk.voles_reserve(channel, rng, 2*n*batch_size + 2*n).unwrap();
     fk_delta.voles_reserve(channel, rng, n*batch_size + n).unwrap();
+    f3_v.voles_reserve(channel, rng, E::online_f3_voles(batch_size)).unwrap();
 
     let key = fk.get_delta();
     CDMOPRFSender{f2_p, f3_p, f2_v, f3_v, fk, fk_delta, da_bits, encoding_la_bits, key_delta_0, b, b_tables, key }

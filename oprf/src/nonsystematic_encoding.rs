@@ -6,9 +6,9 @@
 //! An input x in {0,1}^D is encoded as b1(z) || b0(z) || 1 || 1 with entry k
 //! at alpha^k, where z = G x for a random G in F3^{R x D} and z = 2*b1(z) +
 //! b0(z) coordinatewise. Since x is no longer part of the encoding, the client
-//! also commits to x with D extra laBits, and the check proves
-//! 2*b1(z)_i + b0(z)_i = (G x)_i for every i, that every cell is valid and
-//! that both tail bits are 1.
+//! also commits to the D bits of x with F3 VOLEs, and the check proves that
+//! they are bits, 2*b1(z)_i + b0(z)_i = (G x)_i for every i, that every cell is
+//! valid and that both tail bits are 1.
 
 use hd_quicksilver::homcom::{FComProver, FComVerifier, MacProver, MacVerifier};
 use rand::{CryptoRng, Rng, SeedableRng};
@@ -40,9 +40,18 @@ pub fn ns_parity_cell(i: usize) -> (usize, usize) {
     (i, NS_R + i)
 }
 
-pub fn ns_encode_input(input: F128b, g: &[Vec<F3>]) -> F384b {
+/// The bits of `input` as elements of F3.
+fn input_trits(input: F128b) -> Vec<F3> {
     let x: u128 = input.into();
-    let x: Vec<F3> = (0..NS_D).map(|j| F3{msb: 0, lsb: ((x >> j) & 1) as u8}).collect();
+    (0..NS_D).map(|j| F3{msb: 0, lsb: ((x >> j) & 1) as u8}).collect()
+}
+
+pub fn ns_encode_input(input: F128b, g: &[Vec<F3>]) -> F384b {
+    ns_encode_trits(&input_trits(input), g)
+}
+
+/// b1(G x) || b0(G x) || 1 || 1 for any x in F3^D; `ns_encode_input` for binary x.
+fn ns_encode_trits(x: &[F3], g: &[Vec<F3>]) -> F384b {
     let mut bits = vec![F2::ZERO; NS_N];
     for i in 0..NS_R {
         let mut z = F3::ZERO;
@@ -59,18 +68,97 @@ pub fn ns_encode_input(input: F128b, g: &[Vec<F3>]) -> F384b {
     F384b::from_bits(&bits)
 }
 
-/// x with the bits masked by the client's laBits, D bits per input.
-fn x_masks_len(batch_size: usize) -> usize {
-    batch_size * NS_D / 8
-}
+/// VOLEs of the binary check's masking, one per F3 coefficient of F82t.
+const F82T_DEGREE: usize = 82;
 
 pub struct NonSystematicEncoding384;
+
+impl NonSystematicEncoding384 {
+    /// Client side of the input check for committed values `x` (D trits per
+    /// input) of which `encoded_inputs` are the encodings. An honest client
+    /// commits to the bits of its inputs; tests pass other values.
+    pub(crate) fn prove_with_x<C: AbstractChannel, RNG: CryptoRng + Rng>(
+        x: &[Vec<F3>],
+        encoded_inputs: &[F384b],
+        la_bits: &(Vec<MacProver<F384b>>, Vec<MacProver<F82t>>),
+        f2_p: &mut FComProver<F384b>,
+        f3_p: &mut FComProver<F82t>,
+        fk: &mut FComProver<F384b>,
+        channel: &mut C,
+        rng: &mut RNG,
+    ) -> Vec<F384b> {
+        let g = nonsystematic_code();
+        let batch_size = encoded_inputs.len();
+        let n = NS_N;
+        let (dabits_2, dabits_3) = la_bits;
+
+        // Commit to the encodings and open them masked by the laBits of each input
+        let (coms, c_to_open) = open_masked_encodings_client(encoded_inputs, dabits_2, n, fk, channel, rng);
+
+        // Commit to x with F3 VOLEs; the binary check below proves that these are bits
+        let x_values = x.concat();
+        let x_macs_all = f3_p.input(channel, rng, &x_values).unwrap();
+        channel.flush().unwrap();
+
+        let mut check_macs = Vec::with_capacity(batch_size * (NS_R + 2));
+        let mut binary_triples = Vec::with_capacity(batch_size * NS_D);
+        let mut cell_triples = Vec::with_capacity(batch_size * NS_R);
+        for j in 0..batch_size {
+            // F82t MACs of the bits, from the opened masks: c XOR bit = c + (1 + c) * bit
+            let y_macs: Vec<F82t> = (0..n).map(|i| {
+                let c = F3{msb: 0, lsb: c_to_open[j].bit(i)};
+                dabits_3[i + j*n].mac() + c * dabits_3[i + j*n].mac()
+            }).collect();
+            let x_macs = &x_macs_all[j*NS_D..(j + 1)*NS_D];
+
+            // both tail bits are 1
+            for i in n-2..n {
+                let mac = MacProver::new(F3::ONE, y_macs[i]);
+                check_macs.push(f3_p.affine_add_cst(F3::ONE + F3::ONE, mac));
+            }
+
+            // 2 * b1(z)_i + b0(z)_i - (G x)_i = 0
+            for i in 0..NS_R {
+                let (b1, b0) = ns_parity_cell(i);
+                let mac = (F3::ONE + F3::ONE) * y_macs[b1] + y_macs[b0] - F82t::compute_slice(&g[i], x_macs);
+                check_macs.push(MacProver::new(F3::ZERO, mac));
+            }
+
+            // each x_k is a bit: x_k * (x_k - 1) = 0
+            for k in 0..NS_D {
+                let x_k = MacProver::new(x[j][k], x_macs[k]);
+                binary_triples.push((x_k, f3_p.affine_add_cst(F3::ONE + F3::ONE, x_k), MacProver::new(F3::ZERO, F82t::ZERO)));
+            }
+
+            // each cell must be valid: b1 * b0 = 0, proved on the F2 MACs
+            for i in 0..NS_R {
+                let (b1, b0) = ns_parity_cell(i);
+                cell_triples.push((
+                    f2_p.affine_add_cst(F2::try_from(c_to_open[j].bit(b1)).unwrap(), dabits_2[b1 + j*n]),
+                    f2_p.affine_add_cst(F2::try_from(c_to_open[j].bit(b0)).unwrap(), dabits_2[b0 + j*n]),
+                    MacProver::new(F2::ZERO, F384b::ZERO),
+                ));
+            }
+        }
+
+        f3_p.check_zero(channel, &check_macs).unwrap();
+        drop(check_macs);
+        f3_p.quicksilver_check_multiply(channel, rng, &binary_triples).unwrap();
+        drop(binary_triples);
+        f2_p.quicksilver_check_multiply(channel, rng, &cell_triples).unwrap();
+        coms
+    }
+}
 
 impl InputEncoding for NonSystematicEncoding384 {
     type Field = F384b;
     type Input = F128b;
-    /// n laBits for the bits of the encoding, then D for the bits of x.
-    const LA_BITS_PER_INPUT: usize = NS_N + NS_D;
+    /// one laBit per bit of the encoding; x is committed with F3 VOLEs
+    const LA_BITS_PER_INPUT: usize = NS_N;
+
+    fn online_f3_voles(batch_size: usize) -> usize {
+        NS_D * batch_size + F82T_DEGREE
+    }
 
     fn encode(inputs: &[F128b]) -> Vec<F384b> {
         let g = nonsystematic_code();
@@ -87,67 +175,8 @@ impl InputEncoding for NonSystematicEncoding384 {
         channel: &mut C,
         rng: &mut RNG,
     ) -> Vec<F384b> {
-        let g = nonsystematic_code();
-        let batch_size = encoded_inputs.len();
-        let (n, m) = (NS_N, Self::LA_BITS_PER_INPUT);
-        let (dabits_2, dabits_3) = la_bits;
-
-        // Commit to the encodings and open them masked by the first n laBits of each input
-        let (coms, c_to_open) = open_masked_encodings_client(encoded_inputs, dabits_2, m, fk, channel, rng);
-
-        // Send x masked by the last D laBits of each input
-        let mut x_masks = vec![0u8; x_masks_len(batch_size)];
-        for j in 0..batch_size {
-            let x: u128 = inputs[j].into();
-            for k in 0..NS_D {
-                let bit = ((x >> k) & 1) as u8 ^ u8::from(dabits_2[j*m + n + k].value());
-                x_masks[(j*NS_D + k) / 8] |= bit << (k % 8);
-            }
-        }
-        channel.write_bytes(&x_masks).unwrap();
-        channel.flush().unwrap();
-
-        let mut check_macs = Vec::with_capacity(batch_size * (NS_R + 2));
-        let mut cell_triples = Vec::with_capacity(batch_size * NS_R);
-        for j in 0..batch_size {
-            // F82t MACs of the bits, from the opened masks: c XOR bit = c + (1 + c) * bit
-            let y_macs: Vec<F82t> = (0..n).map(|i| {
-                let c = F3{msb: 0, lsb: c_to_open[j].bit(i)};
-                dabits_3[i + j*m].mac() + c * dabits_3[i + j*m].mac()
-            }).collect();
-            let x_macs: Vec<F82t> = (0..NS_D).map(|k| {
-                let c = F3{msb: 0, lsb: (x_masks[(j*NS_D + k) / 8] >> (k % 8)) & 1};
-                dabits_3[j*m + n + k].mac() + c * dabits_3[j*m + n + k].mac()
-            }).collect();
-
-            // both tail bits are 1
-            for i in n-2..n {
-                let mac = MacProver::new(F3::ONE, y_macs[i]);
-                check_macs.push(f3_p.affine_add_cst(F3::ONE + F3::ONE, mac));
-            }
-
-            // 2 * b1(z)_i + b0(z)_i - (G x)_i = 0
-            for i in 0..NS_R {
-                let (b1, b0) = ns_parity_cell(i);
-                let mac = (F3::ONE + F3::ONE) * y_macs[b1] + y_macs[b0] - F82t::compute_slice(&g[i], &x_macs);
-                check_macs.push(MacProver::new(F3::ZERO, mac));
-            }
-
-            // each cell must be valid: b1 * b0 = 0, proved on the F2 MACs
-            for i in 0..NS_R {
-                let (b1, b0) = ns_parity_cell(i);
-                cell_triples.push((
-                    f2_p.affine_add_cst(F2::try_from(c_to_open[j].bit(b1)).unwrap(), dabits_2[b1 + j*m]),
-                    f2_p.affine_add_cst(F2::try_from(c_to_open[j].bit(b0)).unwrap(), dabits_2[b0 + j*m]),
-                    MacProver::new(F2::ZERO, F384b::ZERO),
-                ));
-            }
-        }
-
-        f3_p.check_zero(channel, &check_macs).unwrap();
-        drop(check_macs);
-        f2_p.quicksilver_check_multiply(channel, rng, &cell_triples).unwrap();
-        coms
+        let x: Vec<Vec<F3>> = inputs.iter().map(|x| input_trits(*x)).collect();
+        Self::prove_with_x(&x, encoded_inputs, la_bits, f2_p, f3_p, fk, channel, rng)
     }
 
     fn check_encoded_input<C: AbstractChannel, RNG: CryptoRng + Rng>(
@@ -160,26 +189,23 @@ impl InputEncoding for NonSystematicEncoding384 {
         rng: &mut RNG,
     ) -> Vec<F384b> {
         let g = nonsystematic_code();
-        let (n, m) = (NS_N, Self::LA_BITS_PER_INPUT);
+        let n = NS_N;
         let (dabits_2, dabits_3) = la_bits;
 
-        let (coms, c_values) = open_masked_encodings_server(batch_size, dabits_2, m, f2_v, fk, channel, rng);
+        let (coms, c_values) = open_masked_encodings_server(batch_size, dabits_2, n, f2_v, fk, channel, rng);
 
-        let mut x_masks = vec![0u8; x_masks_len(batch_size)];
-        channel.read_bytes(&mut x_masks).unwrap();
+        let x_keys_all: Vec<F82t> = f3_v.input(channel, rng, batch_size * NS_D).unwrap().iter().map(|k| k.mac()).collect();
 
         let delta = f3_v.get_delta();
         let mut check_keys = Vec::with_capacity(batch_size * (NS_R + 2));
+        let mut binary_triples = Vec::with_capacity(batch_size * NS_D);
         let mut cell_triples = Vec::with_capacity(batch_size * NS_R);
         for j in 0..batch_size {
             let y_keys: Vec<F82t> = (0..n).map(|i| {
                 let c = F3{msb: 0, lsb: c_values[j].bit(i)};
-                -(c * delta) + dabits_3[i + j*m].mac() + c * dabits_3[i + j*m].mac()
+                -(c * delta) + dabits_3[i + j*n].mac() + c * dabits_3[i + j*n].mac()
             }).collect();
-            let x_keys: Vec<F82t> = (0..NS_D).map(|k| {
-                let c = F3{msb: 0, lsb: (x_masks[(j*NS_D + k) / 8] >> (k % 8)) & 1};
-                -(c * delta) + dabits_3[j*m + n + k].mac() + c * dabits_3[j*m + n + k].mac()
-            }).collect();
+            let x_keys = &x_keys_all[j*NS_D..(j + 1)*NS_D];
 
             for i in n-2..n {
                 check_keys.push(f3_v.affine_add_cst(F3::ONE + F3::ONE, MacVerifier::new(y_keys[i])));
@@ -187,15 +213,20 @@ impl InputEncoding for NonSystematicEncoding384 {
 
             for i in 0..NS_R {
                 let (b1, b0) = ns_parity_cell(i);
-                let key = (F3::ONE + F3::ONE) * y_keys[b1] + y_keys[b0] - F82t::compute_slice(&g[i], &x_keys);
+                let key = (F3::ONE + F3::ONE) * y_keys[b1] + y_keys[b0] - F82t::compute_slice(&g[i], x_keys);
                 check_keys.push(MacVerifier::new(key));
+            }
+
+            for k in 0..NS_D {
+                let x_k = MacVerifier::new(x_keys[k]);
+                binary_triples.push((x_k, f3_v.affine_add_cst(F3::ONE + F3::ONE, x_k), MacVerifier::new(F82t::ZERO)));
             }
 
             for i in 0..NS_R {
                 let (b1, b0) = ns_parity_cell(i);
                 cell_triples.push((
-                    f2_v.affine_add_cst(F2::try_from(c_values[j].bit(b1)).unwrap(), dabits_2[b1 + j*m]),
-                    f2_v.affine_add_cst(F2::try_from(c_values[j].bit(b0)).unwrap(), dabits_2[b0 + j*m]),
+                    f2_v.affine_add_cst(F2::try_from(c_values[j].bit(b1)).unwrap(), dabits_2[b1 + j*n]),
+                    f2_v.affine_add_cst(F2::try_from(c_values[j].bit(b0)).unwrap(), dabits_2[b0 + j*n]),
                     MacVerifier::new(F384b::ZERO),
                 ));
             }
@@ -203,6 +234,8 @@ impl InputEncoding for NonSystematicEncoding384 {
 
         f3_v.check_zero(channel, rng, &check_keys).unwrap();
         drop(check_keys);
+        f3_v.quicksilver_check_multiply(channel, rng, &binary_triples).unwrap();
+        drop(binary_triples);
         f2_v.quicksilver_check_multiply(channel, rng, &cell_triples).unwrap();
         coms
     }
@@ -359,6 +392,11 @@ mod test {
     /// claims input `input` with encoding `encoded`. Returns `None` if the
     /// server accepts, and otherwise the error it rejected with.
     fn server_rejection(input: F128b, encoded: F384b) -> Option<String> {
+        server_rejection_x(input_trits(input), encoded)
+    }
+
+    /// As `server_rejection`, for a client that commits to `x` (D trits).
+    fn server_rejection_x(x: Vec<F3>, encoded: F384b) -> Option<String> {
         let seed = Block::from([0; 16]);
         let b = generate_b(NS_N, &mut AesRng::from_seed(seed));
         let b_client = b.clone();
@@ -367,7 +405,7 @@ mod test {
             let mut rng = AesRng::from_seed(seed);
             let mut channel = channel(client);
             let mut r = init_cdm_oprf_receiver_with_encoding::<E, _, _>(&mut channel, &mut rng, 1, b_client, vec![], OPRFSetting::RevealOutput);
-            E::prove_encoded_input(&[input], &[encoded], &r.encoding_la_bits, &mut r.f2_p, &mut r.f3_p, &mut r.fk, &mut channel, &mut rng);
+            E::prove_with_x(&[x], &[encoded], &r.encoding_la_bits, &mut r.f2_p, &mut r.f3_p, &mut r.fk, &mut channel, &mut rng);
         });
         let server_handle = std::thread::spawn(move || {
             let mut rng = AesRng::from_seed(seed);
@@ -420,6 +458,18 @@ mod test {
         let (x, other) = (F128b::random(&mut rng), F128b::random(&mut rng));
         let err = server_rejection(other, E::encode(&[x])[0]).expect("server accepted an encoding of a different input");
         assert!(err.contains("check_zero failed"), "unexpected rejection: {}", err);
+    }
+
+    #[test]
+    fn test_reject_non_binary_input() {
+        // x with a 2 in place of a bit, encoded consistently: the tail, the cells
+        // and the linear check all hold, so only the binary check can reject it
+        let input = F128b::random(&mut AesRng::from_seed(Block::from([1; 16])));
+        let mut x = input_trits(input);
+        x[0] = F3::ONE + F3::ONE;
+        let y = ns_encode_trits(&x, nonsystematic_code());
+        let err = server_rejection_x(x, y).expect("server accepted a non-binary input");
+        assert!(err.contains("checkMultiply fails"), "unexpected rejection: {}", err);
     }
 
     #[test]

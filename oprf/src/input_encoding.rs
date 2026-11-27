@@ -18,6 +18,13 @@ pub trait InputEncoding {
     /// Number of laBits the input check consumes per input.
     const LA_BITS_PER_INPUT: usize;
 
+    /// Number of VOLEs the input check draws from the F3 commitments (`f3_p`
+    /// of the client, `f3_v` of the server) for a batch, which preprocessing
+    /// reserves so that no VOLE extension runs online.
+    fn online_f3_voles(_batch_size: usize) -> usize {
+        0
+    }
+
     fn encode(inputs: &[Self::Input]) -> Vec<Self::Field>;
 
     /// Client side of the input check of the malicious protocol: commits to
