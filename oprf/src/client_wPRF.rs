@@ -33,8 +33,9 @@ pub fn c_preprocess_client_with_encoding<E: InputEncoding, C: AbstractChannel, R
 where u8: From<<E::Field as FiniteField>::PrimeField>
 {
     let mut out = c_preprocess_client_with_la_bits::<E::Field, F82t, _, _>(channel, rng, batch_size, E::LA_BITS_PER_INPUT);
-    // reserve the F3 VOLEs that the input check of E draws online
+    // reserve the F3 and key VOLEs that the input check of E draws online
     out.2.voles_reserve(channel, rng, E::online_f3_voles(batch_size)).unwrap();
+    out.4.voles_reserve(channel, rng, E::Field::BITS*batch_size + E::online_fk_voles(batch_size)).unwrap();
     out
 }
 
@@ -135,8 +136,9 @@ FComVerifier<E::Field>, FComVerifier<F82t>, FComVerifier<E::Field>, FComVerifier
 where u8: From<<E::Field as FiniteField>::PrimeField>
 {
     let mut out = c_preprocess_server_with_la_bits::<E::Field, F82t, _, _>(channel, rng, batch_size, key, E::LA_BITS_PER_INPUT);
-    // reserve the F3 VOLEs that the input check of E draws online
+    // reserve the F3 and key VOLEs that the input check of E draws online
     out.3.voles_reserve(channel, rng, E::online_f3_voles(batch_size)).unwrap();
+    out.4.voles_reserve(channel, rng, E::Field::BITS*batch_size + E::online_fk_voles(batch_size)).unwrap();
     out
 }
 

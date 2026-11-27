@@ -25,6 +25,12 @@ pub trait InputEncoding {
         0
     }
 
+    /// Number of VOLEs the input check draws from the key VOLEs (`fk`) for a
+    /// batch, beyond committing to the inputs, which preprocessing reserves.
+    fn online_fk_voles(_batch_size: usize) -> usize {
+        0
+    }
+
     fn encode(inputs: &[Self::Input]) -> Vec<Self::Field>;
 
     /// Client side of the input check of the malicious protocol: commits to
@@ -151,6 +157,152 @@ pub(crate) fn open_masked_encodings_server<F: OprfField, C: AbstractChannel, RNG
     (coms, c_values)
 }
 
+/// Client side of the systematic input check, after the encodings have been
+/// opened masked by laBits: `c_to_open[j]` is the encoding of input j XOR the
+/// first 256 of its `stride` laBits. Proves the parity check, the tail and
+/// that every parity cell is valid.
+pub(crate) fn check_systematic_bits_client<C: AbstractChannel, RNG: CryptoRng + Rng>(
+    c_to_open: &[F256b],
+    la_bits: &(Vec<MacProver<F256b>>, Vec<MacProver<F82t>>),
+    n: usize,
+    f2_p: &mut FComProver<F256b>,
+    f3_p: &mut FComProver<F82t>,
+    channel: &mut C,
+    rng: &mut RNG,
+) {
+    let (_, gadget, h) = *linear_code();
+    let batch_size = c_to_open.len();
+    let (dabits_2, dabits_3) = la_bits;
+    
+    // Convert mac to F3 and apply gadget & H
+    let mut check_macs = Vec::with_capacity(batch_size);
+    let mut cell_triples = Vec::with_capacity(batch_size * (N_PRIME - D));
+    let mut c_bit_string = [F3::ZERO; 256];
+    for j in 0..batch_size{
+        let mut mac_f3 = Vec::with_capacity(254);
+
+        for i in 0..256{
+            c_bit_string[i] = F3{msb: 0, lsb: c_to_open[j].bit(i)};
+        }
+    
+        // Convert to F3
+        for i in 254..256{
+            let dabit3_i = dabits_3[i+j*n];
+            let c_i = c_bit_string[i];
+            let mac = dabit3_i.mac() + c_i * dabit3_i.mac();
+            let mac = MacProver::new(F3::ONE, mac);
+            let mac = f3_p.affine_add_cst(F3::ONE + F3::ONE, mac);
+            check_macs.push(mac);
+        }
+    
+        for i in 0..254{
+            let dabit3_i = dabits_3[i+j*n];
+            let c_i = c_bit_string[i];
+    
+    
+            let mac = dabit3_i.mac() + c_i * dabit3_i.mac();
+            mac_f3.push(mac);
+        }
+    
+
+        // each parity cell must be valid: b0 * b1 = 0, proved on the F2
+        // MACs of the same bits, where multiplication is much cheaper
+        for i in 0..(N_PRIME - D){
+            let (b0, b1) = parity_cell(i);
+            cell_triples.push((
+                f2_p.affine_add_cst(coefficient_bit(&c_to_open[j], b0), dabits_2[b0 + j*n]),
+                f2_p.affine_add_cst(coefficient_bit(&c_to_open[j], b1), dabits_2[b1 + j*n]),
+                MacProver::new(F2::ZERO, F256b::ZERO),
+            ));
+        }
+
+        // apply gadget
+        let gadget_out = apply_gadget(mac_f3.try_into().unwrap(), gadget);
+
+        // apply H
+        let check_matrix: [F82t; 63] = apply_parity_check_matrix_f82t(gadget_out, h);
+        for i in 0..63{
+            check_macs.push(MacProver::new(F3::ZERO,check_matrix[i]));
+        }
+
+
+    }
+
+    f3_p.check_zero(channel, &check_macs).unwrap();
+    drop(check_macs);
+    f2_p.quicksilver_check_multiply(channel, rng, &cell_triples).unwrap();
+}
+
+/// Server side of `check_systematic_bits_client`. Panics if the check fails.
+pub(crate) fn check_systematic_bits_server<C: AbstractChannel, RNG: CryptoRng + Rng>(
+    c_values: &[F256b],
+    la_bits: &(Vec<MacVerifier<F256b>>, Vec<MacVerifier<F82t>>),
+    n: usize,
+    f2_v: &mut FComVerifier<F256b>,
+    f3_v: &mut FComVerifier<F82t>,
+    channel: &mut C,
+    rng: &mut RNG,
+) {
+    let (_, gadget, h) = *linear_code();
+    let batch_size = c_values.len();
+    let (dabits_2, dabits_3) = la_bits;
+    
+    // Convert mac to F3 and apply gadget & H
+    let mut check_macs = Vec::with_capacity(batch_size);
+    let mut cell_triples = Vec::with_capacity(batch_size * (N_PRIME - D));
+    let mut c_bit_string = [F3::ZERO; 256];
+    for j in 0..batch_size{
+        let mut mac_f3 = Vec::with_capacity(254);
+
+        for i in 0..256{
+            c_bit_string[i] = F3{msb: 0, lsb: c_values[j].bit(i)};
+        }
+        // Convert to F3
+        for i in 254..256{
+            let dabit3_i = dabits_3[i+j*n];
+            let c_i = c_bit_string[i];
+    
+            let mac = -(c_i*f3_v.get_delta()) + dabit3_i.mac() + c_i * dabit3_i.mac();
+            let mac = MacVerifier::new(mac);
+            let mac = f3_v.affine_add_cst(F3::ONE + F3::ONE, mac);
+            check_macs.push(mac);
+        }
+    
+        for i in 0..254{
+            let dabit3_i = dabits_3[i+j*n];
+            let c_i = c_bit_string[i];
+    
+            let mac = -(c_i*f3_v.get_delta()) + dabit3_i.mac() + c_i * dabit3_i.mac();
+            mac_f3.push(mac);
+        }
+
+
+        // each parity cell must be valid: b0 * b1 = 0, proved on the F2
+        // MACs of the same bits, where multiplication is much cheaper
+        for i in 0..(N_PRIME - D){
+            let (b0, b1) = parity_cell(i);
+            cell_triples.push((
+                f2_v.affine_add_cst(coefficient_bit(&c_values[j], b0), dabits_2[b0 + j*n]),
+                f2_v.affine_add_cst(coefficient_bit(&c_values[j], b1), dabits_2[b1 + j*n]),
+                MacVerifier::new(F256b::ZERO),
+            ));
+        }
+
+        // apply gadget
+        let gadget_out = apply_gadget(mac_f3.try_into().unwrap(), gadget);
+    
+        // apply H
+        let check_matrix: [F82t; 63] = apply_parity_check_matrix_f82t(gadget_out, h);
+        for i in 0..63{
+            check_macs.push(MacVerifier::new(check_matrix[i]));
+        }
+    }
+    
+    f3_v.check_zero(channel, rng, &check_macs).unwrap();
+    drop(check_macs);
+    f2_v.quicksilver_check_multiply(channel, rng, &cell_triples).unwrap();
+}
+
 /// The systematic encoding x || b1(z) || b0(z) || 1 || 1 of `encode_input`
 /// into F256b. The check applies the gadget and the parity check matrix H
 /// to the F82t MACs of the bits, and proves b0 * b1 = 0 for every parity cell.
@@ -181,72 +333,11 @@ impl InputEncoding for SystematicEncoding256 {
         channel: &mut C,
         rng: &mut RNG,
     ) -> Vec<F256b> {
-        let (_, gadget, h) = *linear_code();
-        let batch_size = encoded_inputs.len();
-            
         let n = Self::LA_BITS_PER_INPUT;
-        
-        let (dabits_2, dabits_3) = la_bits;
+        let (dabits_2, _) = la_bits;
         
         let (coms, c_to_open) = open_masked_encodings_client(encoded_inputs, dabits_2, n, fk, channel, rng);
-        
-        // Convert mac to F3 and apply gadget & H
-        let mut check_macs = Vec::with_capacity(batch_size);
-        let mut cell_triples = Vec::with_capacity(batch_size * (N_PRIME - D));
-        let mut c_bit_string = [F3::ZERO; 256];
-        for j in 0..batch_size{
-            let mut mac_f3 = Vec::with_capacity(254);
-
-            for i in 0..256{
-                c_bit_string[i] = F3{msb: 0, lsb: c_to_open[j].bit(i)};
-            }
-        
-            // Convert to F3
-            for i in 254..256{
-                let dabit3_i = dabits_3[i+j*n];
-                let c_i = c_bit_string[i];
-                let mac = dabit3_i.mac() + c_i * dabit3_i.mac();
-                let mac = MacProver::new(F3::ONE, mac);
-                let mac = f3_p.affine_add_cst(F3::ONE + F3::ONE, mac);
-                check_macs.push(mac);
-            }
-        
-            for i in 0..254{
-                let dabit3_i = dabits_3[i+j*n];
-                let c_i = c_bit_string[i];
-        
-        
-                let mac = dabit3_i.mac() + c_i * dabit3_i.mac();
-                mac_f3.push(mac);
-            }
-        
-
-            // each parity cell must be valid: b0 * b1 = 0, proved on the F2
-            // MACs of the same bits, where multiplication is much cheaper
-            for i in 0..(N_PRIME - D){
-                let (b0, b1) = parity_cell(i);
-                cell_triples.push((
-                    f2_p.affine_add_cst(coefficient_bit(&c_to_open[j], b0), dabits_2[b0 + j*n]),
-                    f2_p.affine_add_cst(coefficient_bit(&c_to_open[j], b1), dabits_2[b1 + j*n]),
-                    MacProver::new(F2::ZERO, F256b::ZERO),
-                ));
-            }
-
-            // apply gadget
-            let gadget_out = apply_gadget(mac_f3.try_into().unwrap(), gadget);
-
-            // apply H
-            let check_matrix: [F82t; 63] = apply_parity_check_matrix_f82t(gadget_out, h);
-            for i in 0..63{
-                check_macs.push(MacProver::new(F3::ZERO,check_matrix[i]));
-            }
-
-
-        }
-
-        f3_p.check_zero(channel, &check_macs).unwrap();
-        drop(check_macs);
-        f2_p.quicksilver_check_multiply(channel, rng, &cell_triples).unwrap();
+        check_systematic_bits_client(&c_to_open, la_bits, n, f2_p, f3_p, channel, rng);
         coms
     }
 
@@ -260,66 +351,10 @@ impl InputEncoding for SystematicEncoding256 {
         rng: &mut RNG,
     ) -> Vec<F256b> {
         let n = Self::LA_BITS_PER_INPUT;
-        let(_, gadget, h) = *linear_code();
-        
-        let (dabits_2, dabits_3) = la_bits;
+        let (dabits_2, _) = la_bits;
         
         let (coms, c_values) = open_masked_encodings_server(batch_size, dabits_2, n, f2_v, fk, channel, rng);
-        
-        // Convert mac to F3 and apply gadget & H
-        let mut check_macs = Vec::with_capacity(batch_size);
-        let mut cell_triples = Vec::with_capacity(batch_size * (N_PRIME - D));
-        let mut c_bit_string = [F3::ZERO; 256];
-        for j in 0..batch_size{
-            let mut mac_f3 = Vec::with_capacity(254);
-
-            for i in 0..256{
-                c_bit_string[i] = F3{msb: 0, lsb: c_values[j].bit(i)};
-            }
-            // Convert to F3
-            for i in 254..256{
-                let dabit3_i = dabits_3[i+j*n];
-                let c_i = c_bit_string[i];
-        
-                let mac = -(c_i*f3_v.get_delta()) + dabit3_i.mac() + c_i * dabit3_i.mac();
-                let mac = MacVerifier::new(mac);
-                let mac = f3_v.affine_add_cst(F3::ONE + F3::ONE, mac);
-                check_macs.push(mac);
-            }
-        
-            for i in 0..254{
-                let dabit3_i = dabits_3[i+j*n];
-                let c_i = c_bit_string[i];
-        
-                let mac = -(c_i*f3_v.get_delta()) + dabit3_i.mac() + c_i * dabit3_i.mac();
-                mac_f3.push(mac);
-            }
-
-
-            // each parity cell must be valid: b0 * b1 = 0, proved on the F2
-            // MACs of the same bits, where multiplication is much cheaper
-            for i in 0..(N_PRIME - D){
-                let (b0, b1) = parity_cell(i);
-                cell_triples.push((
-                    f2_v.affine_add_cst(coefficient_bit(&c_values[j], b0), dabits_2[b0 + j*n]),
-                    f2_v.affine_add_cst(coefficient_bit(&c_values[j], b1), dabits_2[b1 + j*n]),
-                    MacVerifier::new(F256b::ZERO),
-                ));
-            }
-
-            // apply gadget
-            let gadget_out = apply_gadget(mac_f3.try_into().unwrap(), gadget);
-        
-            // apply H
-            let check_matrix: [F82t; 63] = apply_parity_check_matrix_f82t(gadget_out, h);
-            for i in 0..63{
-                check_macs.push(MacVerifier::new(check_matrix[i]));
-            }
-        }
-        
-        f3_v.check_zero(channel, rng, &check_macs).unwrap();
-        drop(check_macs);
-        f2_v.quicksilver_check_multiply(channel, rng, &cell_triples).unwrap();
+        check_systematic_bits_server(&c_values, la_bits, n, f2_v, f3_v, channel, rng);
         coms
     }
 }
