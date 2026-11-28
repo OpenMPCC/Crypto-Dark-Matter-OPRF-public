@@ -32,20 +32,21 @@ pub fn c_preprocess_client_with_encoding<E: InputEncoding, C: AbstractChannel, R
       FComProver<F82t>, FComProver<E::Field>, FComProver<E::Field>, FComProver<E::Field>)
 where u8: From<<E::Field as FiniteField>::PrimeField>
 {
-    let mut out = c_preprocess_client_with_la_bits::<E::Field, F82t, _, _>(channel, rng, batch_size, E::LA_BITS_PER_INPUT);
-    // reserve the F3 and key VOLEs that the input check of E draws online
+    let mut out = c_preprocess_client_with_la_bits::<E::Field, F82t, _, _>(channel, rng, batch_size, E::LA_BITS_PER_INPUT, E::online_fk_voles(batch_size));
+    // reserve the F3 VOLEs that the input check of E draws online
     out.2.voles_reserve(channel, rng, E::online_f3_voles(batch_size)).unwrap();
-    out.4.voles_reserve(channel, rng, E::Field::BITS*batch_size + E::online_fk_voles(batch_size)).unwrap();
     out
 }
 
 /// As `c_preprocess_client`, with `la_bits_per_input` laBits per input for
-/// the input check (see `InputEncoding::LA_BITS_PER_INPUT`).
+/// the input check (see `InputEncoding::LA_BITS_PER_INPUT`) and
+/// `online_fk_voles` extra key VOLEs (see `InputEncoding::online_fk_voles`).
 pub fn c_preprocess_client_with_la_bits<Fb: OprfField, Fp: FiniteField, C: AbstractChannel, RNG: CryptoRng + Rng>(
     channel: &mut C,
     rng: &mut RNG,
     batch_size: usize,
     la_bits_per_input: usize,
+    online_fk_voles: usize,
 ) -> ((Vec<OPRFSharing<Fb>>, Vec<Fp::PrimeField>), 
 (Vec<MacProver<Fb>>, Vec<MacProver<Fp>>),
       FComProver<Fp>, FComProver<Fb>, FComProver<Fb>, FComProver<Fb>)
@@ -62,7 +63,7 @@ Fp::PrimeField: TryFrom<u8>
     let (lpn_setup_params_f2, lpn_extend_params_f2) = choose_lpn_parameters::<Fb>(batch_size*m*3);
     let mut fcom_p_2 = FComProver::<Fb>::init_from_previous_setup_sender(channel, rng, lpn_setup_params_f2, lpn_extend_params_f2, a).unwrap();
 
-    let (fcom_k_params, fcom_k_params_extend) = choose_lpn_parameters::<Fb>(batch_size*n);
+    let (fcom_k_params, fcom_k_params_extend) = choose_lpn_parameters::<Fb>(batch_size*n + online_fk_voles);
     let mut fcom_k = FComProver::<Fb>::init_from_previous_setup_sender(channel, rng, fcom_k_params, fcom_k_params_extend, a).unwrap();
 
     let (lpn_share_setup_params, lpn_share_extend_params) = choose_lpn_parameters::<Fb>(batch_size*n);
@@ -105,7 +106,7 @@ Fp::PrimeField: TryFrom<u8>
     // runs online: n for the F2 cell check, and n per input from each of the
     // key VOLEs.
     fcom_p_2.voles_reserve(channel, rng, n).unwrap();
-    fcom_k.voles_reserve(channel, rng, n*batch_size).unwrap();
+    fcom_k.voles_reserve(channel, rng, n*batch_size + online_fk_voles).unwrap();
     fcom_k_delta.voles_reserve(channel, rng, n*batch_size).unwrap();
     return (ha_bits, encoding_dabits, fcom_p_3, fcom_p_2, fcom_k, fcom_k_delta);
 }
@@ -135,21 +136,22 @@ pub fn c_preprocess_server_with_encoding<E: InputEncoding, C: AbstractChannel, R
 FComVerifier<E::Field>, FComVerifier<F82t>, FComVerifier<E::Field>, FComVerifier<E::Field>)
 where u8: From<<E::Field as FiniteField>::PrimeField>
 {
-    let mut out = c_preprocess_server_with_la_bits::<E::Field, F82t, _, _>(channel, rng, batch_size, key, E::LA_BITS_PER_INPUT);
-    // reserve the F3 and key VOLEs that the input check of E draws online
+    let mut out = c_preprocess_server_with_la_bits::<E::Field, F82t, _, _>(channel, rng, batch_size, key, E::LA_BITS_PER_INPUT, E::online_fk_voles(batch_size));
+    // reserve the F3 VOLEs that the input check of E draws online
     out.3.voles_reserve(channel, rng, E::online_f3_voles(batch_size)).unwrap();
-    out.4.voles_reserve(channel, rng, E::Field::BITS*batch_size + E::online_fk_voles(batch_size)).unwrap();
     out
 }
 
 /// As `c_preprocess_server`, with `la_bits_per_input` laBits per input for
-/// the input check (see `InputEncoding::LA_BITS_PER_INPUT`).
+/// the input check (see `InputEncoding::LA_BITS_PER_INPUT`) and
+/// `online_fk_voles` extra key VOLEs (see `InputEncoding::online_fk_voles`).
 pub fn c_preprocess_server_with_la_bits<Fb: OprfField, Fp: FiniteField, C: AbstractChannel, RNG: CryptoRng + Rng>(
     channel: &mut C,
     rng: &mut RNG,
     batch_size: usize,
     key: Fb,
     la_bits_per_input: usize,
+    online_fk_voles: usize,
 ) -> ((Vec<OPRFSharing<Fb>>, Vec<Fp::PrimeField>), 
 (Vec<MacVerifier<Fb>>, Vec<MacVerifier<Fp>>),
 FComVerifier<Fb>, FComVerifier<Fp>, FComVerifier<Fb>, FComVerifier<Fb>)
@@ -166,7 +168,7 @@ Fp::PrimeField: TryFrom<u8>
     let (lpn_setup_params_f2, lpn_extend_params_f2) = choose_lpn_parameters::<Fb>(batch_size*m*3);
     let mut fcom_v_2 = FComVerifier::<Fb>::init_from_previous_setup_receiver(channel, rng, lpn_setup_params_f2, lpn_extend_params_f2, a).unwrap();
 
-    let (fcom_k_params, fcom_k_params_extend) = choose_lpn_parameters::<Fb>(batch_size*n);
+    let (fcom_k_params, fcom_k_params_extend) = choose_lpn_parameters::<Fb>(batch_size*n + online_fk_voles);
     let mut fcom_k: FComVerifier<Fb> = FComVerifier::<Fb>::init_with_picked_delta_and_ot_receiver(channel, rng, fcom_k_params, fcom_k_params_extend, key, a).unwrap();
 
     let (lpn_share_setup_params, lpn_share_extend_params) = choose_lpn_parameters::<Fb>(batch_size*n);
@@ -206,7 +208,7 @@ Fp::PrimeField: TryFrom<u8>
 
     // Reserve every VOLE that the online phase draws; see c_preprocess_client_with_la_bits.
     fcom_v_2.voles_reserve(channel, rng, n).unwrap();
-    fcom_k.voles_reserve(channel, rng, n*batch_size).unwrap();
+    fcom_k.voles_reserve(channel, rng, n*batch_size + online_fk_voles).unwrap();
     fcom_k_delta.voles_reserve(channel, rng, n*batch_size).unwrap();
     return (ha_bits, encoding_dabits, fcom_v_2, fcom_v_3, fcom_k, fcom_k_delta);
 }

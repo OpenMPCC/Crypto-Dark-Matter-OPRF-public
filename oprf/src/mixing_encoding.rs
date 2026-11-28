@@ -302,11 +302,18 @@ mod test {
 
     #[test]
     fn test_half_malicious_oprf_mixing() {
+        // batch 8 once needed a second key VOLE extension, which ocelot cannot run
+        for batch_size in [1, 2, 8] {
+            half_malicious_oprf_mixing(batch_size);
+        }
+    }
+
+    fn half_malicious_oprf_mixing(batch_size: usize) {
         let seed = Block::from([0; 16]);
         let (b, bc) = generate_fixed_b();
         let bs = bc.clone();
         let mut rng = AesRng::from_seed(seed);
-        let inputs = vec![F128b::random(&mut rng), F128b::random(&mut rng)];
+        let inputs: Vec<F128b> = (0..batch_size).map(|_| F128b::random(&mut rng)).collect();
         let inputs_client = inputs.clone();
         let key = F256b::random(&mut rng);
 

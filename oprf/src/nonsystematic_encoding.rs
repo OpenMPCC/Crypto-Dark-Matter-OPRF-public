@@ -350,7 +350,7 @@ mod test {
     #[test]
     fn test_no_vole_extensions_online() {
         // preprocessing must size the VOLE pools for all laBits of the encoding
-        for batch_size in [2, 64] {
+        for batch_size in [1, 2, 8, 64] {
             assert_eq!(online_vole_extensions::<crate::input_encoding::SystematicEncoding256>(batch_size), [0; 12], "n = 256, batch {}", batch_size);
             assert_eq!(online_vole_extensions::<E>(batch_size), [0; 12], "n = 384, batch {}", batch_size);
             assert_eq!(online_vole_extensions::<crate::mixing_encoding::MixingInversionEncoding256>(batch_size), [0; 12], "mixing, batch {}", batch_size);
