@@ -83,6 +83,21 @@ Exhaustive counts and toy attacks (d <= 24, n <= 64) refine three points above.
   (`NonSystematicInversionEncoding384`), which removes the additive structure the attack needs
   whatever the cost model says.
 
+## The single pinned differential
+
+The criterion above concerns stacks of `r >= r_min = 3` differentials. A single pinned differential
+(r = 1) fits the budget, e.g. `(a, b) = (79, 19)` at 109 bits, but its class `L_0` has size
+`Bin(384, 1/2)`, so the attacker must try about `2^112.3` pinnings until one has `|L_0| <= tau = 76`,
+as against the many-to-one parameters of [APRR24]. This costs about `2^120` queries and, since one
+differential offers only about `3^b` pinnings (`2^30` for b = 19), at least `2^140` operations for the
+base points of the cheapest mix of differentials within the budget, before the search for the
+`2^82` or so differentials it needs. Without that limit, i.e. if the cheapest differential supplied
+every pinning, the count would be about `2^130`. The code alone therefore blocks this route by
+about 12 bits in time, while its query count stays below `2^128`. The field inversion of
+`NonSystematicInversionEncoding384` removes the route altogether: inversion over `F_{2^n}`, n even,
+is differentially 4-uniform (Nyberg 1993), so at most 4 base points share an output difference,
+far fewer than the `N = tau + 8 = 84` the attack needs.
+
 ## Caveats
 
 Both attack estimates are heuristic. Only the condition `dmin(G) > d` would bound the integral attack unconditionally,
