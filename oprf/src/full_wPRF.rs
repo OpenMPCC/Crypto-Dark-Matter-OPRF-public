@@ -932,9 +932,9 @@ mod test{
 
     
     use rand::SeedableRng;
-    use scuttlebutt::{field::{F256b, F64b}, AesRng, Block, Channel};
+    use scuttlebutt::{field::{F256b, F384b, F64b}, AesRng, Block, Channel};
 
-    use crate::matrix_util::generate_precompute_tables;
+    use crate::matrix_util::{generate_b, generate_precompute_tables};
 
     use super::*;
 
@@ -1077,5 +1077,64 @@ mod test{
             }
         }
 
+    }
+
+    /// Runs the weak PRF on `inputs` over the field F with a random 82 x n
+    /// matrix B, and checks the output against `w_prf_clear`.
+    fn run_w_prf<F: OprfField>(inputs: Vec<F>)
+    where u8: From<<F as FiniteField>::PrimeField>
+    {
+        let seed = Block::from([0; 16]);
+
+        let mut b_rng = AesRng::from_seed(seed);
+        let b = generate_b(F::BITS, &mut b_rng);
+        assert_eq!(b[0].len(), F::BITS);
+
+        let mut bc = generate_precompute_tables(&b);
+        let mut bs = bc.clone();
+        let b_client = b.clone();
+
+        let inputs_thread = inputs.clone();
+        let len = inputs.len();
+        let (client, server) = UnixStream::pair().unwrap();
+        let handle = std::thread::spawn(move || {
+            let mut rng = AesRng::from_seed(seed);
+            let reader = BufReader::new(client.try_clone().unwrap());
+            let writer = BufWriter::new(client);
+            let mut channel = Channel::new(reader, writer);
+
+            let (mut da_bits, _, mut fcom_p_2, mut fcom_v_2, mut fcom_v_3, _, mut fcom_k, mut fcom_k_delta, mac_delta) = preprocess_client::<F, F82t, _, _>(&mut channel, &mut rng, len);
+            w_prf_client(inputs_thread, len, &mut channel, &mut rng, &b_client, &mut bc, &mut da_bits, &mut fcom_p_2, &mut fcom_v_2, &mut fcom_v_3, &mut fcom_k, &mut fcom_k_delta, mac_delta)
+        });
+
+        let mut rng = AesRng::from_seed(seed);
+        let reader = BufReader::new(server.try_clone().unwrap());
+        let writer = BufWriter::new(server);
+        let mut channel = Channel::new(reader, writer);
+
+        let (mut da_bits, _, mut fcom_p_2, mut fcom_v_2, mut fcom_p_3, _, mut fcom_k, mut fcom_k_delta, key_delta) = preprocess_server::<F, F82t, _, _>(&mut channel, &mut rng, len);
+        let key = fcom_k.get_delta();
+        w_prf_server(key, len, &mut channel, &mut rng, &b, &mut bs, &mut da_bits, &mut fcom_p_2, &mut fcom_v_2, &mut fcom_p_3, &mut fcom_k, &mut fcom_k_delta, key_delta);
+        let fk_x = handle.join().unwrap();
+
+        assert_eq!(fk_x.len(), 82*len);
+        for j in 0..len{
+            let clear = w_prf_clear(key, inputs[j], &b);
+            for i in 0..82{
+                assert_eq!(fk_x[j*82 + i], clear[i], "Output of wPRF does not match clear output at index {i} for input {j}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_w_prf_single_f384b(){
+        let mut rng = AesRng::from_seed(Block::from([1; 16]));
+        run_w_prf(vec![F384b::random(&mut rng)]);
+    }
+
+    #[test]
+    fn test_w_prf_batch_f384b(){
+        let mut rng = AesRng::from_seed(Block::from([1; 16]));
+        run_w_prf((0..4).map(|_| F384b::random(&mut rng)).collect());
     }
 }

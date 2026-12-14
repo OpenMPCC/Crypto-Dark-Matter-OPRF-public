@@ -1,4 +1,4 @@
-use scuttlebutt::{field::{F256b, FiniteField, F2}, ring::FiniteRing};
+use scuttlebutt::{field::{F256b, F384b, FiniteField, F2}, ring::FiniteRing};
 
 /// A binary extension field F_{2^n} = F_2[alpha] in which the weak PRF is
 /// evaluated. Entry k of a bit string is the coefficient of alpha^k.
@@ -64,10 +64,43 @@ impl OprfField for F256b {
     }
 }
 
+impl OprfField for F384b {
+    const BITS: usize = 384;
+
+    #[inline]
+    fn bit(&self, k: usize) -> u8 {
+        ((self.limbs[k / 128] >> (k % 128)) & 1) as u8
+    }
+
+    fn from_bits(bits: &[F2]) -> Self {
+        assert!(bits.len() <= Self::BITS);
+        let mut y = F384b::ZERO;
+        for (k, bit) in bits.iter().enumerate() {
+            y.limbs[k / 128] |= (u8::from(*bit) as u128) << (k % 128);
+        }
+        y
+    }
+
+    #[inline]
+    fn mul_bit(&self, bit: F2) -> Self {
+        bit * *self
+    }
+
+    #[inline]
+    fn mul_alpha_pow(&self, k: usize) -> Self {
+        self.pow_mul(k)
+    }
+
+    #[inline]
+    fn mul_alpha(&mut self) {
+        self.shift_left_once();
+    }
+}
+
 #[cfg(test)]
 mod test {
     use rand::SeedableRng;
-    use scuttlebutt::{field::{F256b, F2}, AesRng, Block};
+    use scuttlebutt::{field::{F256b, F384b, F2}, AesRng, Block};
 
     use super::OprfField;
 
@@ -88,5 +121,10 @@ mod test {
     #[test]
     fn test_f256b() {
         check_field::<F256b>();
+    }
+
+    #[test]
+    fn test_f384b() {
+        check_field::<F384b>();
     }
 }
