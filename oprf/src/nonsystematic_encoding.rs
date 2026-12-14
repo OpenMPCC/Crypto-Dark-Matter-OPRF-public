@@ -12,7 +12,7 @@
 //!
 //! `NonSystematicInversionEncoding384` evaluates the weak PRF on E(x)^-1. The
 //! code keeps the expected number of related inputs of the two-query attack
-//! near 2^-48; the inversion removes the additive structure of the encoded
+//! near 2^-49, summed over all shifts; the inversion removes the additive structure of the encoded
 //! set, so the protection against the integral attack does not rest on the
 //! cost model behind the choice of n.
 

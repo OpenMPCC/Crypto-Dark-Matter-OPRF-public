@@ -34,7 +34,7 @@ commit to `x` separately and prove that it is binary.
 cheapest differential. The script reproduces the published values: `(43, 30)` and cost 91 at `r' = 191`, `2^{−51.5}`
 at `r' = 192` and `2^{50}` at `r' = 128`.
 
-| `r'` | `n` | related inputs per branch | `r_min · cost_min` vs 121 |
+| `r'` | `n` | related inputs per branch (eq. 12, s = 2, uncorrected) | `r_min · cost_min` vs 121 |
 |---|---|---|---|
 | 128 | 258 | `2^{50.0}` | 106, affordable |
 | 160 | 322 | `2^{−0.8}` | 143, blocked ×1.18 |
@@ -71,12 +71,15 @@ the search with the lowest pentanomial of each degree gives the same picture as 
 
 Exhaustive counts and toy attacks (d <= 24, n <= 64) refine three points above.
 
-* **Shift.** With the tail `1 || 1`, the strongest relation is the shift by `alpha` (s = 1), not
-  s = 2: it has about 3 times more related inputs and costs the decoder only one guessed bit. At
-  `r' = 191` this moves the estimate per branch from `2^{-49.9}` to about `2^{-48.3}`.
-* **Model of Shin et al.** Their count (eq. 12) omits a factor `(2/3)^F` for the cells that the
+* **Model of Shin et al.** Their count (eq. 12) omits a factor `(2/3)^F` for the F cells that the
   shift flips, and overestimates the related inputs at s = 2 by a factor 1.5 to 4. With the factor,
   the exhaustive counts match the model.
+* **Shift.** With the tail `1 || 1`, the strongest relation is the shift by `alpha` (s = 1), not
+  s = 2, and it costs the decoder only one guessed bit. With the factor, at `r' = 191` and our
+  modulus (F = 3 at s = 1, F = 4 at s = 2), the model gives `2^{-50.1}` related inputs at s = 1,
+  `2^{-52.2}` at s = 2 and about `2^{-49.1}` summed over all shifts. For comparison, the parameters
+  of van Baarsen et al. (CCS 2026: `r' = 192`, a single constant one, n = 385) give `2^{-50.5}` at
+  s = 1 and `2^{-48.4}` in total, since a single tail bit admits related inputs at every shift.
 * **Integral attack.** The attack still succeeded one to two bits beyond the threshold of the cost
   model, which is therefore not conservative to the bit. This is small against the margin at
   `r' = 191`, but it is why the encoding is used with the field inversion
