@@ -1,59 +1,61 @@
 use hd_quicksilver::homcom::{FComProver, FComVerifier};
 use rand::{CryptoRng, Rng, SeedableRng};
-use scuttlebutt::{field::{F128b, F256b, F82t, FiniteField}, ring::FiniteRing, serialization::CanonicalSerialize, AbstractChannel, AesRng, Block};
+use scuttlebutt::{field::{F128b, F82t, FiniteField}, AbstractChannel, AesRng, Block};
+
+use crate::oprf_field::OprfField;
 use std::io::{self, Result};
 
-pub fn lift_prover_vole<C: AbstractChannel, RNG: CryptoRng + Rng>(
-    fcom: &mut FComProver<F256b>,
+pub fn lift_prover_vole<F: OprfField, C: AbstractChannel, RNG: CryptoRng + Rng>(
+    fcom: &mut FComProver<F>,
     channel: &mut C,
     rng: &mut RNG,
     size: usize,
-)-> (F256b, F256b){
+)-> (F, F){
     let mut oles = Vec::with_capacity(size);
     for _ in 0..size {
         let ole = fcom.random(channel, rng).unwrap();
         oles.push(ole);
     }
     let mut out = oles[0].mac();
-    let mut value:F256b = (oles[0].value()).into() ;
-    let mut pow = F256b::ONE;
+    let mut value:F = (oles[0].value()).into() ;
+    let mut pow = F::ONE;
     for i in 1..oles.len() {
-        pow.shift_left_once();
-        out = out + oles[i].mac().pow_mul(i);
+        pow.mul_alpha();
+        out = out + oles[i].mac().mul_alpha_pow(i);
         value = value + oles[i].value() * pow;
     }
     (value, out)
 }
 
-pub fn lift_prover_vole_to_higher_field<C: AbstractChannel, RNG: CryptoRng + Rng>(
+pub fn lift_prover_vole_to_higher_field<F: OprfField + From<F128b>, C: AbstractChannel, RNG: CryptoRng + Rng>(
     fcom: &mut FComProver<F128b>,
     channel: &mut C,
     rng: &mut RNG,
     size: usize,
-)-> (F256b, F256b){
+)-> (F, F){
     let mut oles = Vec::with_capacity(size);
     for _ in 0..size {
         let ole = fcom.random(channel, rng).unwrap();
         oles.push(ole);
     }
     let mut out = oles[0].mac().into();
-    let mut value:F256b = (oles[0].value()).into() ;
-    let mut pow = F256b::ONE;
+    let mut value:F = (oles[0].value()).into() ;
+    let mut pow = F::ONE;
     for i in 1..oles.len() {
-        pow.shift_left_once();
-        let mac: F256b = oles[i].mac().into();
+        pow.mul_alpha();
+        let mac: F = oles[i].mac().into();
         out = out + mac * pow;
-        value = value + oles[i].value() * pow;
+        value = value + pow.mul_bit(oles[i].value());
     }
     (value, out)
 }
 
-pub fn lift_verifier_vole<C: AbstractChannel, RNG: CryptoRng + Rng>(
-    fcom: &mut FComVerifier<F256b>,
+pub fn lift_verifier_vole<F: OprfField, C: AbstractChannel, RNG: CryptoRng + Rng>(
+    fcom: &mut FComVerifier<F>,
     channel: &mut C,
     rng: &mut RNG,
     size: usize,
-) -> F256b{
+) -> F{
     let mut oles = Vec::with_capacity(size);
     for _ in 0..size {
         let ole = fcom.random(channel, rng).unwrap();
@@ -61,27 +63,27 @@ pub fn lift_verifier_vole<C: AbstractChannel, RNG: CryptoRng + Rng>(
     }
     let mut out = oles[0].mac();
     for i in 1..oles.len() {
-        out = out + oles[i].mac().pow_mul(i);
+        out = out + oles[i].mac().mul_alpha_pow(i);
     }
     out
 }
 
-pub fn lift_verifier_vole_to_higher_field<C: AbstractChannel, RNG: CryptoRng + Rng>(
+pub fn lift_verifier_vole_to_higher_field<F: OprfField + From<F128b>, C: AbstractChannel, RNG: CryptoRng + Rng>(
     fcom: &mut FComVerifier<F128b>,
     channel: &mut C,
     rng: &mut RNG,
     size: usize,
-) -> F256b{
+) -> F{
     let mut oles = Vec::with_capacity(size);
     for _ in 0..size {
         let ole = fcom.random(channel, rng).unwrap();
         oles.push(ole);
     }
     let mut out = oles[0].mac().into();
-    let mut pow = F256b::ONE;
+    let mut pow = F::ONE;
     for i in 1..oles.len() {
-        pow.shift_left_once();
-        let mac: F256b = oles[i].mac().into();
+        pow.mul_alpha();
+        let mac: F = oles[i].mac().into();
         out = out + mac * pow;
     }
     out
@@ -177,25 +179,25 @@ pub fn open_extension_mac_verifier<C: AbstractChannel, FE: FiniteField>(
     }
 }
 
-pub fn lift_sharing<const N: usize>(index: usize, sharing: &Vec<(crate::dabits::OPRFSharing<F256b>, crate::dabits::OPRFSharing<F82t>)>)
--> (F256b, F256b, F256b){
-    let values: Vec<F256b> = sharing[N*index..N*index + N].iter().map(|x| x.0.0.into()).collect();
-    let macs: Vec<F256b> = sharing[N*index..N*index + N].iter().map(|x| x.0.1.mac().into()).collect();
-    let keys: Vec<F256b> = sharing[N*index..N*index + N].iter().map(|x| x.0.2.mac().into()).collect();
-    lift_array::<{N}>(values, macs, keys)
+pub fn lift_sharing<F: OprfField>(n: usize, index: usize, sharing: &Vec<(crate::dabits::OPRFSharing<F>, crate::dabits::OPRFSharing<F82t>)>)
+-> (F, F, F){
+    let values: Vec<F> = sharing[n*index..n*index + n].iter().map(|x| x.0.0.into()).collect();
+    let macs: Vec<F> = sharing[n*index..n*index + n].iter().map(|x| x.0.1.mac().into()).collect();
+    let keys: Vec<F> = sharing[n*index..n*index + n].iter().map(|x| x.0.2.mac().into()).collect();
+    lift_array(values, macs, keys)
 }
 
-pub fn lift_array<const N: usize>(values: Vec<F256b>, mut macs: Vec<F256b>, mut keys: Vec<F256b>)
--> (F256b, F256b, F256b){
+pub fn lift_array<F: OprfField>(values: Vec<F>, mut macs: Vec<F>, mut keys: Vec<F>)
+-> (F, F, F){
     let mut value = values[0];
     let mut mac = macs[0];
     let mut key = keys[0];
-    let mut pow = F256b::ONE;
-    for i in 1..N{
-        pow.shift_left_once();
+    let mut pow = F::ONE;
+    for i in 1..values.len(){
+        pow.mul_alpha();
         value += values[i] * pow;
-        mac += macs[i].pow_mul(i);
-        key += keys[i].pow_mul(i);
+        mac += macs[i].mul_alpha_pow(i);
+        key += keys[i].mul_alpha_pow(i);
     }
     (value, mac, key)
 }
@@ -203,11 +205,11 @@ pub fn lift_array<const N: usize>(values: Vec<F256b>, mut macs: Vec<F256b>, mut 
 
 
 // Implementation of F_{EQ} from https://eprint.iacr.org/2020/925.pdf
-pub fn weak_equality_second<C: AbstractChannel, RNG: CryptoRng + Rng>(
+pub fn weak_equality_second<F: FiniteField, C: AbstractChannel, RNG: CryptoRng + Rng>(
     channel: &mut C,
     _rng: &mut RNG,
-    values: &mut Vec<F256b>,
-    _fcom: &mut FComVerifier<F256b>,
+    values: &mut Vec<F>,
+    _fcom: &mut FComVerifier<F>,
 ) -> Result<()>{
     let batch_size = values.len();
 
@@ -220,7 +222,7 @@ pub fn weak_equality_second<C: AbstractChannel, RNG: CryptoRng + Rng>(
     channel.flush()?;
 
     // Get opening of commitment from b
-    let v_b: Vec<F256b> = channel.read_serializable_seq(batch_size)?;
+    let v_b: Vec<F> = channel.read_serializable_seq(batch_size)?;
 
     let mut hasher = blake3::Hasher::new();
     for val in v_b.iter(){
@@ -241,11 +243,11 @@ pub fn weak_equality_second<C: AbstractChannel, RNG: CryptoRng + Rng>(
     Ok(())
 }
 
-pub fn weak_equality_first<C: AbstractChannel, RNG: CryptoRng + Rng>(
+pub fn weak_equality_first<F: FiniteField, C: AbstractChannel, RNG: CryptoRng + Rng>(
     channel: &mut C,
     _rng: &mut RNG,
-    values: &mut Vec<F256b>,
-    _fcom: &mut FComProver<F256b>,
+    values: &mut Vec<F>,
+    _fcom: &mut FComProver<F>,
 ) -> Result<()>{
     let batch_size = values.len();
 
@@ -260,12 +262,12 @@ pub fn weak_equality_first<C: AbstractChannel, RNG: CryptoRng + Rng>(
     channel.flush()?;
 
     // get V_A from A
-    let v_a: Vec<F256b> = channel.read_serializable_seq(batch_size)?;
+    let v_a: Vec<F> = channel.read_serializable_seq(batch_size)?;
 
     // Check V_A = V_B
     for i in 0..batch_size{
         if v_a[i] != values[i]{
-            let zeros = vec![F256b::ZERO; batch_size];
+            let zeros = vec![F::ZERO; batch_size];
             channel.write_serializable_seq(&zeros)?;
             channel.flush()?;
             return Err(io::Error::new(io::ErrorKind::Other, "V_A != V_B"));
@@ -286,7 +288,7 @@ mod test{
 
     use ocelot::svole::wykw::{LPN_EXTEND_SMALL, LPN_SETUP_SMALL};
     use rand::SeedableRng;
-    use scuttlebutt::{field::F128b, AesRng, Block, Channel};
+    use scuttlebutt::{field::{F128b, F256b}, ring::FiniteRing, AesRng, Block, Channel};
     use super::*;
 
     #[test]
@@ -325,7 +327,7 @@ mod test{
             let writer = BufWriter::new(client);
             let mut channel = Channel::new(reader, writer);
             let mut fcom2 = FComProver::<F128b>::init(&mut channel, &mut rng, LPN_SETUP_SMALL, LPN_EXTEND_SMALL).unwrap();
-            let out = lift_prover_vole_to_higher_field(&mut fcom2, &mut channel, &mut rng, 64);
+            let out = lift_prover_vole_to_higher_field::<F256b, _, _>(&mut fcom2, &mut channel, &mut rng, 64);
             return out;
         });
 
@@ -334,7 +336,7 @@ mod test{
         let writer = BufWriter::new(server);
         let mut channel = Channel::new(reader, writer);
         let mut fcom2 = FComVerifier::<F128b>::init(&mut channel, &mut rng, LPN_SETUP_SMALL, LPN_EXTEND_SMALL).unwrap();
-        let out = lift_verifier_vole_to_higher_field(&mut fcom2, &mut channel, &mut rng, 64);
+        let out = lift_verifier_vole_to_higher_field::<F256b, _, _>(&mut fcom2, &mut channel, &mut rng, 64);
 
         let client = handle.join().unwrap();
 

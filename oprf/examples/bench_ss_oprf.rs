@@ -10,6 +10,7 @@ fn main(){
         let batch_size = 1<<i;
         let (b, bc) = generate_fixed_b();
         let bs = bc.clone();
+        let b_client = b.clone();
 
         let handle = std::thread::spawn(move  || {
             let mut rng = AesRng::from_seed(Default::default());
@@ -23,7 +24,7 @@ fn main(){
             }
             let t_start = Instant::now();
 
-            let mut cdmoprfreceiver = init_cdm_oprf_receiver(&mut channel, &mut rng, inputs.len(), b, bc, OPRFSetting::SecretShareOutput);
+            let mut cdmoprfreceiver = init_cdm_oprf_receiver(&mut channel, &mut rng, inputs.len(), b_client, bc, OPRFSetting::SecretShareOutput);
             let time_pre = t_start.elapsed();
             let t_start = Instant::now();
             let fk_x = cdmoprfreceiver.oprf_client(inputs, &mut channel, &mut rng);
