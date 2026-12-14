@@ -86,6 +86,7 @@ fn main() {
     }
     writeln!(out).unwrap();
     let bs = bc.clone();
+    let b_client = b.clone();
 
     // --- run the real protocol, honestly, over an in-process channel -------
     let (client, server) = track_unix_channel_pair();
@@ -94,7 +95,7 @@ fn main() {
         let mut channel = client;
         let inputs: Vec<F128b> = xs.iter().map(|&v| F128b::from(v)).collect();
         let mut receiver =
-            init_cdm_oprf_receiver(&mut channel, &mut rng, inputs.len(), b, bc, OPRFSetting::RevealOutput);
+            init_cdm_oprf_receiver(&mut channel, &mut rng, inputs.len(), b_client, bc, OPRFSetting::RevealOutput);
         receiver.oprf_client(inputs, &mut channel, &mut rng)
     });
 
